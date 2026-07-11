@@ -1,0 +1,27 @@
+__pycache__/
+__pycache__/*
+credentials.txt
+# Captcha-Archiv: Bild + .conf mit Guess/Ergebnis – enthaelt personenbezogene
+# Captcha-Aufnahmen und darf nicht ins Repo.
+.captcha/
+# Trainierte Captcha-Modelle und das Verzeichnis, in dem Docker Compose das
+# Modell erwartet. Die `.pt`-Dateien sind gross (mehrere MB) und aus den
+# mitgelieferten Beispielbildern reproduzierbar – werden einmal lokal erzeugt
+# via `python3 captcha_solver_cli.py train` (oder im Container via
+# `docker compose run --rm sim24 python3 captcha_solver_cli.py train`).
+# Das `models/`-Verzeichnis selbst wird bei Bedarf automatisch angelegt.
+*.log
+captcha_solver/__pycache__/
+# Docker-Compose bind-mount source: Antwortdatei + Captcha-Bild, falls
+# die OCR inaktiv ist. Laufzeit-Artefakt, nicht Source. Wird bei Bedarf
+# automatisch angelegt.
+captcha-runtime/
+# Lokale Python-Virtualenv für die Captcha-OCR-Toolchain (torch + numpy +
+# pillow + CUDA-Abhängigkeiten). Wird per `python3 -m venv .venv &&
+# .venv/bin/pip install -r requirements.txt` angelegt; in Docker wird die
+# Toolchain ueber `Dockerfile` ins Image gebaut und ist hier nicht noetig.
+.venv/
+venv/
+out/
+.claude/
+config.json/

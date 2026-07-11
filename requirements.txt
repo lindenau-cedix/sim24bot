@@ -1,0 +1,23 @@
+# Python-Dependencies für sim24.
+#
+# Diese Datei wird vom Dockerfile und für lokale Entwicklung genutzt
+# (`pip install -r requirements.txt`).
+#
+# CPU-torch ist absichtlich: das Captcha-CRNN läuft auf einer Handvoll
+# 200x50-Bildern pro Stunde, da gibt es keinen GPU-Bedarf. Mit der
+# expliziten PyTorch-CPU-Extra-Index-URL landet hier immer der ~250-MB-
+# CPU-Build; ohne die Zeile würde `pip install torch>=2.0` aktuell den
+# ~2 GB großen GPU-Stack mit cuda-toolkit, nvidia-cudnn, nvidia-cublas,
+# triton, nvidia-nccl etc. aufloesen, was sowohl das Image als auch
+# lokale Setups unnoetig aufbläht und bei schlechter Verbindung zu
+# ReadTimeoutErrorn fuehren kann.
+#
+# Wer ein GPU-Image braucht, kann die Extra-Index-Zeile ersetzen durch
+#   --extra-index-url https://download.pytorch.org/whl/cu121
+# (CUDA-Build einer Version, die der Treiberversion entspricht).
+
+--extra-index-url https://download.pytorch.org/whl/cpu
+
+torch>=2.0
+numpy>=1.24
+pillow>=9.0

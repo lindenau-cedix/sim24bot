@@ -1,0 +1,82 @@
+# docker-compose.yml – Dauerlauf-Monitor für sim24.
+#
+# Standard-Setup:
+#   docker compose build
+#   docker compose up -d
+#   docker compose logs -f
+#
+# Voraussetzungen auf dem Host:
+#   - config.json (oder credentials.txt) mit gültigen sim24-Zugangsdaten
+#   - optional: models/captcha_net.pt für die lokale Captcha-OCR
+#
+# Beide werden per bind-mount in den Container gemappt (siehe "volumes:").
+# Im Container sucht sim24.py die Dateien an den im Code dokumentierten
+# Pfaden, also unter /app/config.json, /app/credentials.txt bzw.
+# /app/models/captcha_net.pt.
+
+services:
+  sim24:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    image: sim24:latest
+    container_name: sim24-monitor
+    restart: unless-stopped
+
+    # Sicherheit: nur das, was der Monitor wirklich braucht.
+    # - cap-drop ALL: nichts überflüssiges
+    # - read_only /app: nur die gemounteten Volumes sind beschreibbar
+    # - tmpfs für /tmp und /app/.captcha (Captcha-Archiv; flüchtig,
+    #   persistente Aufzeichnung passiert extern oder gar nicht)
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+    cap_add:
+      - NET_RAW       # nicht zwingend; nur falls jemand später ICMP-Pings o.ä. ergänzt
+    read_only: true
+    tmpfs:
+      - /tmp:size=64m,mode=1777
+      - /app/.captcha:size=64m,mode=0755,uid=1000,gid=1000
+
+    # Volumes:
+    # - ./config.json:/app/config.json:ro   – sim24-Zugangsdaten (vom Host)
+    # - ./credentials.txt:/app/credentials.txt:ro – Alternative
+    # - ./models:/app/models                – trainiertes Captcha-Modell
+    #   (oder leer lassen, dann ist die OCR inaktiv)
+    # - ./captcha-runtime:/app/captcha-runtime – sim24 schreibt das
+    #   Antwortdatei-Pendant "sim24_captcha.txt" hierhin, falls OCR
+    #   inaktiv ist; gemountet, damit der Code nicht im Container
+    #   verschwindet, wenn er neu startet.
+    volumes:
+      - ./config.json:/app/config.json:ro
+      - ./credentials.txt:/app/credentials.txt:ro
+      - ./models:/app/models
+      - ./captcha-runtime:/app/captcha-runtime
+    environment:
+      # Credentials direkt via Env haben Vorrang vor config.json/credentials.txt
+      # (siehe AGENTS.md, Abschnitt "Zugangsdaten" / sim24.py load_credentials()).
+      # In docker-compose.yml setzt man sie besser NICHT hier, sondern in
+      # einer .env-Datei neben diesem Compose-File (siehe .env.example).
+      SIM24_CAPTCHA_MIN_CONF: "0.30"
+      SIM24_CAPTCHA_OCR_ATTEMPTS: "5"
+      # Falls man das Captcha fix vorgeben will (kein OCR, kein Dialog):
+      # SIM24_CAPTCHA: "abc12"
+      # Falls man OCR komplett ausschalten will:
+      # SIM24_CAPTCHA_OCR: "0"
+      TZ: Europe/Berlin
+
+    # Falls die Host-Firewall keine interaktiven Container mag, kann man
+    # den Netzwerkmodus auf "host" setzen (Linux-only) – sinnvoll z. B.
+    # hinter VPN-Tunnels, wo der Container sonst Probleme mit MTU/DNS hat.
+    # Standard: bridge mit NAT (klappt in den allermeisten Setups).
+    network_mode: bridge
+
+    # DNS-Override (optional, falls der Host-DNS im Container nicht greift).
+    # dns:
+    #   - 1.1.1.1
+    #   - 9.9.9.9
+
+    # Resource-Limits (optional, anpassen):
+    # mem_limit: 512m
+    # cpus: 1.0
