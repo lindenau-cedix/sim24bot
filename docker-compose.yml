@@ -80,3 +80,34 @@ services:
     # Resource-Limits (optional, anpassen):
     # mem_limit: 512m
     # cpus: 1.0
+
+    # command: ueberschreibt das `CMD ["python3", ..., "monitor", ...]`
+    # aus dem Dockerfile. Per Default laeuft hier der Button-Polling-Modus
+    # (kein curl, kein speed.cloudflare.com, kein messbedingter Highspeed-
+    # Volumenverbrauch); sobald der 'Buchen'-Button aktiv ist, wird gebucht.
+    # Das Intervall (in Sekunden) kann auch ueber SIM24_POLL_INTERVAL in
+    # der .env-Datei neben docker-compose.yml gesetzt werden.
+    command:
+      - python3
+      - /app/sim24.py
+      - monitor
+      - --mode
+      - button-poll
+      - --poll-interval
+      - "60"
+      - --cooldown
+      - "180"
+      - --config
+      - /app/config.json
+
+    # ALT (auskommentiert): klassischer Speedtest-Monitor. Wer lieber alle
+    # 20 s einen CDN-Download misst und nur bei Drosselung bucht, ersetzt
+    # den command:-Block oben durch:
+    # command:
+    #   - python3
+    #   - /app/sim24.py
+    #   - monitor
+    #   - --config
+    #   - /app/config.json
+    # (CMD aus dem Dockerfile tut genau das, wenn `command:` weggelassen
+    # wird.)

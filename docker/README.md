@@ -173,6 +173,40 @@ Dockerfile verdrahtet; wer den ändern will, hat zwei Optionen:
        command: python3 /app/sim24.py monitor --interval 10 --speed-threshold 5
    ```
 
+### Button-Polling-Modus (ohne Speedtest)
+
+Wer den Drosselungs-Speedtest gegen `https://speed.cloudflare.com/__down`
+nicht machen will (z. B. weil die Leitung gerade den CDN-Endpoint nicht
+erreicht, oder weil man das messbedingte Volumen sparen möchte), kann auf
+`--mode button-poll` umstellen. Der Monitor pollt dann nur die
+`/mytariff/invoice/showGprsDataUsage`-Seite und bucht sofort, sobald der
+„Buchen"-Button aktiv ist. Wenn der Button inaktiv ist, wartet der Monitor
+sein `--poll-interval` ab und prüft erneut (kein endloses Warten).
+
+```yaml
+services:
+  sim24:
+    # ... Standard-Setup
+    command:
+      - python3
+      - /app/sim24.py
+      - monitor
+      - --mode
+      - button-poll
+      - --poll-interval
+      - "60"          # alle 60 s pruefen (Standard)
+      - --cooldown
+      - "180"         # nach jedem Buchungslauf
+      - --config
+      - /app/config.json
+```
+
+Das Intervall kann auch ueber `SIM24_POLL_INTERVAL` (Compose-Env) gesetzt
+werden – z. B. `SIM24_POLL_INTERVAL=30` in der `.env` neben
+`docker-compose.yml`. Voraussetzung: sim24 muss den Buchen-Button bei
+Drosselung oder freiem Volumen-Kontingent zuverlaessig aktivieren. Wer
+darauf nicht vertraut, bleibt beim klassischen `--mode speedtest` (Default).
+
 ## Migration von systemd
 
 Wer vorher `systemd/install-user-service.sh` benutzt hat:

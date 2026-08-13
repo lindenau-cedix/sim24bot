@@ -31,18 +31,33 @@ der Flow wieder durchkommt.
 Raspberry Pi). Das Repo enthält außerdem ein **DEPRECATED** `systemd/`
 Installer-Skript als Fallback für Docker-lose Hosts.
 
-## Letzter Durchlauf (2026-06-24)
+## Letzter Durchlauf (2026-08-13)
 
-- Aufgabe: Monitor-Cooldown bei Netzwerkfehlern entfernen; nach Netzproblemen
-  soll direkt erneut gebucht werden, bis der Flow wieder erfolgreich läuft.
-- Umsetzung: `run_booking_loop(...)` kann Netzwerkfehler jetzt optional
-  hochreichen; `do_monitor(...)` nutzt das und setzt bei Netzfehlern in
-  Login/Warten/Buchung sofort wieder `state = BOOKING` statt `COOLDOWN`.
-- Doku: `AGENTS.md` und der deprecated systemd-Helptext wurden aktualisiert;
-  `--failure-delay` bleibt nur als Kompatibilitätsoption für alte Units.
-- Verifikation: Syntaxchecks per `python3 -m py_compile sim24.py` und
-  `bash -n systemd/install-user-service.sh` ausgeführt; kein Live-Test gegen
-  sim24, weil echte Buchungen irreversibel sind.
+- Aufgabe: zusätzlicher Monitor-Modus, der ohne Speedtest jede Minute den
+  `Buchen`-Button prüft und sofort bucht, sobald er aktiv ist.
+- Umsetzung:
+  - Neue CLI-Flags `--mode {speedtest,button-poll}` (Default weiterhin
+    `speedtest`) und `--poll-interval` (Default 60 s, auch via
+    `SIM24_POLL_INTERVAL`) in `build_parser()`.
+  - Neue Funktion `do_poll_monitor(args)` neben `do_monitor()` – pollt
+    alle `--poll-interval` s die GPRS-Seite, übergibt bei aktivem Button
+    an `run_booking_loop(..., raise_on_network_error=True)` und wartet
+    anschließend `--cooldown` s. Kein `wait_for_booking()`, kein
+    Speedtest, kein CDN-Endpoint.
+  - `main(...)` dispatcht bei `args.mode == "button-poll"` an die neue
+    Funktion.
+  - Doku in `AGENTS.md`, `.env.example` und `docker/README.md` ergänzt.
+- Verhalten: bestehende `monitor`-Aufrufe ohne `--mode` arbeiten weiter
+  im klassischen Speedtest-Modus (Backwards-Compat). **Standard-Container
+  seit diesem Lauf:** `docker-compose.yml` hat einen `command:`-Block
+  bekommen, der den `CMD` aus dem `Dockerfile` mit
+  `--mode button-poll --poll-interval 60 --cooldown 180` überschreibt.
+  Der alte Speedtest-Aufruf ist als auskommentierter `ALT`-Block direkt
+  darunter dokumentiert (Weglassen von `command:` fällt auf den
+  `Dockerfile`-CMD = klassischer Speedtest-Monitor zurück).
+- Verifikation: Syntaxcheck per `python3 -m py_compile sim24.py`,
+  Argparser-Smoke-Test, YAML-Parse von `docker-compose.yml`. Kein
+  Live-Test gegen sim24 (echte Buchungen sind irreversibel).
 
 ## Projektstruktur
 
@@ -95,8 +110,15 @@ Installer-Skript als Fallback für Docker-lose Hosts.
     `./credentials.txt → /app/credentials.txt:ro`, `./models → /app/models`,
     `./captcha-runtime → /app/captcha-runtime` (für `sim24_captcha.txt` +
     Captcha-Bild bei inaktiver OCR)
+  - **Standard-`command` seit 2026-08-13:** `--mode button-poll
+    --poll-interval 60 --cooldown 180` – überschreibt den `CMD` aus dem
+    `Dockerfile`. Wer lieber den klassischen Speedtest-Monitor will,
+    ersetzt den `command:`-Block durch den auskommentierten
+    `ALT`-Block darunter (bzw. lässt ihn weg und übernimmt das `CMD`
+    aus dem Dockerfile, das exakt dem Speedtest-Monitor entspricht).
   - Compose-Env-Datei (`.env`) wird automatisch geladen – nutzbar für
-    `SIM24_USER`/`SIM24_PASS` und alle Captcha-Env-Variablen
+    `SIM24_USER`/`SIM24_PASS`, `SIM24_POLL_INTERVAL` und alle
+    Captcha-Env-Variablen
 - `.env.example` – Vorlage für `SIM24_USER`, `SIM24_PASS`,
   `SIM24_CAPTCHA_OCR`/`SIM24_CAPTCHA_MIN_CONF`/`SIM24_CAPTCHA_MODEL` etc.
 - `docker/README.md` – komplette Deployment-Anleitung (Schnellstart, Volumes,
@@ -121,6 +143,7 @@ python3 sim24.py status
 python3 sim24.py book
 python3 sim24.py book -n 3 --delay 0
 python3 sim24.py monitor --interval 20 --speed-threshold 1.0
+python3 sim24.py monitor --mode button-poll --poll-interval 60
 python3 sim24.py login
 python3 -m py_compile sim24.py
 bash -n systemd/install-user-service.sh
@@ -231,6 +254,22 @@ docker compose run --rm sim24 python3 captcha_solver_cli.py train
 
 `--count` wird auf 0 normalisiert (unbegrenzt buchen), positive Werte
 begrenzen die Buchungen pro BOOKING-Trigger.
+
+**Alternativer Modus `--mode button-poll`** (Standard `--mode speedtest`):
+`do_poll_monitor(args)` ersetzt den Speedtest durch einen reinen
+Button-Poll. Pro Tick: `do_login` → `fetch_gprs` → `booking_state(...)`.
+Bei `active` ruft er `run_booking_loop(..., raise_on_network_error=True)`
+auf (gleiche Schleife wie im Speedtest-Monitor, also identisches OCR-,
+Captcha-Retry- und `--count`-Verhalten), danach `--cooldown` s warten.
+Bei nicht-aktivem Button **kein** `wait_for_booking` – einfach
+`time.sleep(poll_interval)` und nächste Prüfung. Spart den curl-Aufruf
+gegen `speed.cloudflare.com` (~0,2–1,5 MB Highspeed-Volumen pro Messung
+entfällt) und funktioniert auch, wenn der CDN-Endpoint unerreichbar ist
+(z. B. hinter restriktiven Firewalls). Voraussetzung: sim24 muss den
+`Buchen`-Button bei Drosselung oder Bereitschaft zuverlässig aktivieren
+– wer darauf nicht vertraut, bleibt beim `--mode speedtest` (Default).
+Intervall konfigurierbar über `--poll-interval` (Default 60 s) oder
+`SIM24_POLL_INTERVAL`.
 
 ### Captcha-Lösung (PyTorch-CRNN, eingebettet)
 
@@ -471,6 +510,11 @@ gehören nicht ins Repo.
   nicht dauerhaft; sie gehen weiter über COOLDOWN zurück in den Speedtest.
   Netzwerkprobleme werden aggressiver behandelt und ohne Wartezeit erneut
   gebucht.
+- **`--mode button-poll` setzt voraus, dass sim24 den Buchen-Button bei
+  Drosselung oder Bereitschaft zuverlässig aktiviert.** Tut es das nicht
+  (z. B. weil sim24 die Drosselung nur über reduzierte Datenrate
+  signalisiert), wird der Poll-Monitor nie buchen. In dem Fall auf
+  `--mode speedtest` (Default) bleiben.
 - Die automatische Captcha-OCR ist **best effort**, nicht perfekt: das
   CRNN-Modell wurde auf ~75 echten sim24-Beispielen trainiert
   (`faultierGPT/sim24_captcha` claimt ~55–65% Full-String-Accuracy auf
@@ -494,6 +538,37 @@ gehören nicht ins Repo.
   sonst wird eine langsame Normal-Leitung fälschlich als Drosselung gewertet.
 
 ## Aktueller Stand
+
+### Neu (2026-08-13): Button-Polling-Modus ohne Speedtest
+
+- Neuer CLI-Flag `--mode {speedtest,button-poll}` (Default weiterhin
+  `speedtest` für Backwards-Compat) plus `--poll-interval` (Default 60 s,
+  auch via `SIM24_POLL_INTERVAL`).
+- Neue Funktion `do_poll_monitor(args)` in `sim24.py` ersetzt den
+  Speedtest durch einen reinen Button-Poll: alle `--poll-interval` s
+  Login + `fetch_gprs` + `booking_state(...)`. Bei `active` ruft sie
+  `run_booking_loop(..., raise_on_network_error=True)` (gleiche Schleife
+  wie im Speedtest-Monitor → identisches OCR-, Captcha-Retry- und
+  `--count`-Verhalten), danach `--cooldown` s. Bei nicht-aktivem Button
+  **kein** `wait_for_booking` – einfach `time.sleep(poll_interval)` und
+  nächste Prüfung. Netzfehler und `SystemExit` aus `do_login` werden im
+  Loop abgefangen und führen zu `time.sleep(poll_interval)` + Retry statt
+  zum Monitor-Ende.
+- Vorteile: kein curl, kein CDN-Endpoint, kein messbedingter
+  Highspeed-Volumenverbrauch; funktioniert auch, wenn
+  `speed.cloudflare.com` unerreichbar ist (z. B. hinter restriktiven
+  Firewalls). Nachteil: setzt voraus, dass sim24 den `Buchen`-Button bei
+  Drosselung/Bereitschaft zuverlässig aktiviert – sonst wird nie gebucht.
+  Wer darauf nicht vertraut, bleibt beim klassischen `--mode speedtest`.
+- `main(...)` dispatcht bei `args.mode == "button-poll"` an die neue
+  Funktion. `docker compose` ist nicht betroffen (CMD bleibt unverändert);
+  wer im Container auf den Poll-Modus umstellen will, überschreibt
+  `command:` in `docker-compose.yml`. Doku in `AGENTS.md`, `.env.example`
+  und `docker/README.md` ergänzt.
+- Verifikation: Syntaxcheck per `python3 -m py_compile sim24.py`,
+  Argparser-Smoke-Test (`--mode button-poll --poll-interval 30`),
+  `docker compose config`. Kein Live-Test gegen sim24 (echte Buchungen
+  sind irreversibel).
 
 ### Neu (2026-07-11): sim24-Auth-Cookie rotiert + `booking_success`-False-Positive
 

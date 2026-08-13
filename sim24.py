@@ -2381,6 +2381,96 @@ def do_monitor(args) -> int:
 
 
 # --------------------------------------------------------------------------- #
+#  Button-Polling-Monitor (kein Speedtest, pollt nur den 'Buchen'-Button)
+# --------------------------------------------------------------------------- #
+def do_poll_monitor(args) -> int:
+    """Dauerlauf, der ohne Speedtest nur den 'Buchen'-Button pollt.
+
+    Pro Tick: Login, GPRS-Seite laden, Button-Zustand pruefen.
+      - 'active'   -> sofort run_booking_loop() (bis sim24 nicht mehr buchen
+        laesst, gesteuert durch --count / BOOKING_HARD_CAP). Danach COOLDOWN.
+      - nicht aktiv -> kein Warten, einfach nach poll_interval erneut pruefen.
+
+    Vorteile gegenueber do_monitor():
+      - kein curl, kein CDN-Endpoint, kein messbedingter Highspeed-Verbrauch
+      - laeuft auch wenn speed.cloudflare.com unerreichbar ist (z.B. hinter
+        restriktiven Firewalls)
+    Voraussetzung: sim24 muss den 'Buchen'-Button bei Drosselung oder
+    Bereitschaft zuverlaessig aktivieren. Wer darauf nicht vertraut, bleibt
+    beim klassischen --mode speedtest.
+
+    Wiederverwendet do_login, fetch_gprs, booking_state, run_booking_loop und
+    monitor_log, damit OCR, Captcha-Retry, --count-Limit und die Netzfehler-
+    Semantik identisch zum Speedtest-Monitor sind.
+    """
+    user, pw = load_credentials(args)
+    cooldown = max(0.0, getattr(args, "cooldown", 180.0) or 0.0)
+    poll_interval = max(1.0, float(
+        os.environ.get("SIM24_POLL_INTERVAL")
+        or getattr(args, "poll_interval", 60.0) or 60.0
+    ))
+
+    raw_count = getattr(args, "count", None)
+    args.count = 0 if raw_count is None or raw_count <= 0 else raw_count
+    if args.count <= 0:
+        cap_txt = "bis Nachbuchen nicht mehr moeglich"
+    else:
+        cap_txt = f"max. {args.count} pro Trigger"
+
+    monitor_log(
+        f"Poll-Monitor gestartet: pruefe 'Buchen' alle {poll_interval:g}s, "
+        f"Buchungen {cap_txt}, COOLDOWN {cooldown:g}s nach jedem Lauf."
+    )
+
+    while True:
+        sess = Session(verbose=args.verbose, dump_dir=args.dump,
+                       insecure=args.insecure)
+        try:
+            do_login(sess, user, pw, args.verbose)
+            r = fetch_gprs(sess)
+            state = booking_state(parse_page(r.text))
+            monitor_log(
+                f"Poll: 'Buchen' = {booking_state_text(state)}."
+            )
+
+            if state != "active":
+                time.sleep(poll_interval)
+                continue
+
+            monitor_log("'Buchen' aktiv – buche jetzt.")
+            ok, rc = run_booking_loop(
+                sess, args, raise_on_network_error=True
+            )
+            monitor_log(
+                f"Lauf beendet: {ok} Buchung(en), Code {rc}."
+            )
+
+        except (urllib.error.URLError, TimeoutError, ConnectionError,
+                ssl.SSLError) as e:
+            monitor_log(
+                f"Netzfehler im Poll-Monitor ({e}); "
+                f"neuer Versuch in {poll_interval:g}s."
+            )
+            time.sleep(poll_interval)
+            continue
+        except SystemExit as e:
+            # do_login ruft fail() -> sys.exit(); im Dauerlauf nicht beenden.
+            monitor_log(f"Login abgebrochen ({e}); neuer Versuch in "
+                        f"{poll_interval:g}s.")
+            time.sleep(poll_interval)
+            continue
+        except Exception as e:
+            monitor_log(f"Unerwarteter Fehler ({type(e).__name__}: {e}); "
+                        f"neuer Versuch in {poll_interval:g}s.")
+            time.sleep(poll_interval)
+            continue
+
+        if cooldown > 0:
+            monitor_log(f"COOLDOWN {cooldown:g}s ...")
+            time.sleep(cooldown)
+
+
+# --------------------------------------------------------------------------- #
 #  CLI
 # --------------------------------------------------------------------------- #
 def build_parser() -> argparse.ArgumentParser:
@@ -2388,8 +2478,11 @@ def build_parser() -> argparse.ArgumentParser:
         description="sim24 Datenvolumen nachbuchen (ohne Browser).")
     p.add_argument("command", choices=["book", "status", "login", "monitor"],
                    help="book = nachbuchen, status = Verbrauch zeigen, "
-                        "login = nur anmelden, monitor = Datengeschwindigkeit "
-                        "messen und bei Drosselung automatisch nachbuchen")
+                        "login = nur anmelden, monitor = Dauerlauf; mit "
+                        "--mode speedtest (Standard) wird die Geschwindigkeit "
+                        "gemessen und bei Drosselung gebucht, mit --mode "
+                        "button-poll nur der 'Buchen'-Button alle "
+                        "--poll-interval s geprueft")
     p.add_argument("--user", "-u", help="Benutzername (sonst Env/Config/Abfrage)")
     p.add_argument("--password", "-p", help="Passwort (sonst Env/Config/Abfrage)")
     p.add_argument("--config", "-c", help="Pfad zur config.json")
@@ -2435,6 +2528,20 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--interval", type=float, default=20.0,
                    help="Speedtest-Intervall fuer 'monitor' in Sekunden "
                         "(Standard 20)")
+    p.add_argument("--mode", choices=["speedtest", "button-poll"],
+                   default="speedtest",
+                   help="monitor: 'speedtest' = klassischer Speedtest-Monitor "
+                        "(Standard); 'button-poll' = pollt nur den 'Buchen'-"
+                        "Button alle --poll-interval s und bucht, sobald "
+                        "aktiv. Kein curl, kein CDN-Endpoint, weniger "
+                        "Highspeed-Volumenverbrauch. Setzt voraus, dass "
+                        "sim24 den Button bei Drosselung/Bereitschaft "
+                        "zuverlaessig aktiviert.")
+    p.add_argument("--poll-interval", type=float, default=60.0, metavar="SEK",
+                   help="monitor (button-poll): Sekunden zwischen Button-"
+                        "Pruefungen (Standard 60; auch SIM24_POLL_INTERVAL). "
+                        "Bei aktivem Button wird sofort gebucht; danach folgt "
+                        "COOLDOWN und dann die naechste Pruefung.")
     p.add_argument("--speed-threshold", type=float, default=1.0, metavar="MBIT",
                    help="Drosselungsschwelle in Mbit/s; gemessene Rate darunter "
                         "gilt als gedrosselt (Standard 1.0)")
@@ -2469,6 +2576,8 @@ def main(argv=None) -> int:
     args = build_parser().parse_args(argv)
     configure_captcha_ocr(args)
     if args.command == "monitor":
+        if getattr(args, "mode", "speedtest") == "button-poll":
+            return do_poll_monitor(args)
         return do_monitor(args)
 
     last_err = None
