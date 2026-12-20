@@ -43,10 +43,19 @@ chmod 600 credentials.txt
 #       sie automatisch in den Container durch.
 #
 #    c) Frisch im Container trainieren – dauert auf CPU 10-30 min,
-#       auf GPU Sekunden. Die Trainingsbilder liegen schon im Repo
-#       (examples/ + examples1/, 75 echte sim24-Captchas, MIT vom
-#       Upstream):
-docker compose run --rm sim24 python3 captcha_solver_cli.py train \
+#       auf GPU Sekunden. ACHTUNG: die Trainingsbilder (examples/ +
+#       examples1/, 75 echte sim24-Captchas aus dem Upstream-Repo
+#       lindenau-cedix/sim24_captcha) liegen in diesem Checkout NICHT
+#       vor und sind auch nicht im Image. Sie muessen vorher beschafft
+#       und gemountet werden, sonst meldet der CLI
+#       "No labelled captchas found in ['examples']":
+#
+#       git clone --depth 1 https://github.com/lindenau-cedix/sim24_captcha.git /tmp/cap
+#       cp -r /tmp/cap/examples /tmp/cap/examples1 .
+#
+docker compose run --rm -v "$PWD/examples:/app/examples:ro" \
+                    -v "$PWD/examples1:/app/examples1:ro" \
+                    sim24 python3 /app/captcha_solver_cli.py train \
                     --data examples examples1
 #       trainiertes Modell landet in ./models/captcha_net.pt und wird
 #       vom Container per bind-mount gelesen (Variante b).
@@ -68,11 +77,110 @@ docker compose logs -f
 ## Was passiert beim Start
 
 Der Compose-Stack startet einen einzigen Container (`sim24-monitor`), der
-im Vordergrund `python3 sim24.py monitor` ausführt – also dauerhaft alle
-`--interval` Sekunden (Standard 20 s) einen Speedtest macht und bei
-Drosselung automatisch nachbucht. Logs landen via `docker compose logs -f`
+im Vordergrund `python3 sim24.py monitor --mode button-poll …` ausführt –
+also dauerhaft den „Buchen"-Button prüft und sofort nachbucht, sobald er
+aktiv ist (kein Speedtest, kein CDN-Endpoint). Der `command:`-Block in
+`docker-compose.yml` überschreibt dabei den `CMD` aus dem `Dockerfile`;
+wer lieber den klassischen Speedtest-Monitor will, tauscht den Block gegen
+den auskommentierten `ALT`-Block. Logs landen via `docker compose logs -f`
 auf der Konsole; ohne `-f` kann man sie z. B. mit `journalctl -u docker`
 oder einem Log-Collector (Promtail/Loki etc.) abholen.
+
+### Der Login bleibt erhalten
+
+Der Monitor meldet sich **nicht** bei jedem Poll-Tick neu an – ein Login
+kostet bei sim24 ein Captcha (und bei aktivem 2FA einen Code). Stattdessen
+wird die Sitzung (Cookie-Session) über alle Ticks hinweg weiterverwendet;
+neu angemeldet wird nur, wenn sim24 die Sitzung wirklich verworfen hat
+(die Seite zeigt dann wieder das Login-Formular).
+
+Damit das auch über `docker compose restart` bzw. einen Absturz hinaus
+klappt, legt sim24.py die Session-Cookies in
+`./captcha-runtime/cookies.json` ab (gemountetes Volume, auf dem Host
+sichtbar) und liest sie beim nächsten Start wieder ein:
+
+```
+4 gespeicherte Session-Cookies geladen (/app/captcha-runtime/cookies.json).
+[2/?] Nachbuchseite laden ...
+[2026-12-13 16:44:00] Poll: 'Buchen' = nein (Button derzeit deaktiviert – noch Datenvolumen vorhanden).
+```
+
+Im Log siehst du also an einem **„Login OK."**, dass tatsächlich neu
+angemeldet wurde (mit Captcha/2FA). Fehlt diese Zeile, wird die
+bestehende Sitzung weiterverwendet.
+
+Die Datei enthält gültige Sitzungs-Token und wird mit `chmod 600`
+angelegt. Sie gehört nicht ins Git-Repo (`captcha-runtime/` ist bereits
+ausgeschlossen). Erzwungener Neustart der Anmeldung:
+
+```bash
+# Session-Datei löschen (der Container schreibt sie mit root-Rechten)
+docker compose run --rm --entrypoint sh sim24 -c 'rm -f /app/captcha-runtime/cookies.json'
+docker compose restart
+```
+
+Der Pfad lässt sich per `--cookie-file PFAD` bzw. `SIM24_COOKIE_FILE`
+umbiegen; `--no-persist-session` schaltet die Persistenz ganz ab.
+
+## Zugangsdaten: drei Quellen, eine Wahrheit
+
+sim24.py liest die Zugangsdaten in dieser Reihenfolge:
+
+1. `--user`/`--password` bzw. `SIM24_USER`/`SIM24_PASS` (CLI schlägt Env)
+2. `--config <pfad>` (falls gesetzt)
+3. `./config.json`, `./credentials.txt`
+4. `~/.config/sim24/config.json`, `~/.config/sim24/credentials.txt`
+
+Wichtig: `.env` ist **keine** eigenständige Quelle im Container, sondern
+speist nur die `${...}`-Platzhalter in `docker-compose.yml`. Damit die
+Werte aus `.env` wirklich im Container landen, stehen dort ausdrücklich
+Einträge wie `SIM24_USER: "${SIM24_USER:-}"`.
+
+Wenn mehrere Quellen existieren und sich widersprechen (z.B. ein altes
+Passwort in `config.json`, ein neues in `credentials.txt`), probiert
+sim24.py **alle** vollständigen Paare nacheinander durch – das erste
+funktionierende gewinnt. Ein veraltetes Passwort in einer Datei macht
+damit die anderen Quellen nicht mehr unerreichbar.
+
+### 2FA (Authentifizierungs-App)
+
+Hat sim24 den zweiten Faktor aktiv, fragt der Login zusätzlich einen
+zeitbasierten Code ab. Im Container rechnet sim24.py ihn selbst –
+es gibt dort ja kein TTY zum Handeingeben. Das Secret kommt aus der
+`.env` neben `docker-compose.yml`:
+
+```bash
+# in .env eintragen (Base32-String aus dem sim24-2FA-Setup)
+SIM24_TOTP_SECRET=JBSWY3DPEHPK3PXP
+```
+
+Das Compose-File reicht es als `SIM24_TOTP_SECRET: "${SIM24_TOTP_SECRET:-}"`
+in den Container durch. Alternativ steht das Secret in der `config.json`
+(Schlüssel `totp_secret`) – die ist ohnehin als Volume eingebunden und
+damit für Host **und** Container wirksam.
+
+Prüfen, ob das Secret stimmt:
+
+```bash
+docker compose run --rm sim24 python3 /app/sim24.py totp
+# -> 2FA-Code: 123456   (noch 18s gueltig)
+```
+
+Der Code muss mit dem in der Auth-App übereinstimmen. Das Secret wird
+nie ausgegeben oder geloggt.
+
+**Im Log erkennst du den 2FA-Schritt an:**
+
+```
+2FA-Secret aus config.json
+2FA-Schritt erkannt (Feld 'totpCode') – sende TOTP-Code ...
+Login OK.
+```
+
+sim24 fragt den Code nach dem Passwort in einem zweiten Formular ab
+(„Code aus der Authentifizierungs-App"). sim24.py trägt den errechneten
+Code ein und schickt ihn ab; bei Ablehnung wird automatisch ein neuer
+Code versucht.
 
 ## Volumes & Persistenz
 
@@ -82,6 +190,24 @@ oder einem Log-Collector (Promtail/Loki etc.) abholen.
 | `./credentials.txt`   | `/app/credentials.txt`     | ro    | sim24-Zugangsdaten (Legacy-Format)             |
 | `./models/`           | `/app/models/`             | rw    | Trainiertes Captcha-OCR-Modell – ueberschreibt ggf. das im Image gebackene Modell |
 | `./captcha-runtime/`  | `/app/captcha-runtime/`    | rw    | Antwortdatei + Bild, falls OCR inaktiv         |
+
+> **Warum `cap_add: DAC_OVERRIDE`?** Der Container läuft als root mit
+> `cap_drop: ALL`. Zugangsdaten-Dateien stehen typischerweise auf
+> `chmod 600` (Eigentümer = Host-Benutzer). **Ohne `CAP_DAC_OVERRIDE`
+> darf root die Datei des uid 1000 nicht lesen** – SELinux ist dann
+> korrekt eingestellt, aber der Zugriff scheitert trotzdem an den
+> Unix-Dateirechten. Symptom: `Kein Benutzername angegeben` bzw.
+> `Kein 2FA-Secret gefunden`, obwohl die Datei existiert.
+>
+> Gegenprobe:
+> ```bash
+> docker run --rm                -v "$PWD/config.json:/c:ro,z" alpine:3 cat /c   # liest
+> docker run --rm --cap-drop ALL -v "$PWD/config.json:/c:ro,z" alpine:3 cat /c   # Permission denied
+> ```
+>
+> Alternative: den Container als Host-Benutzer laufen lassen
+> (`user: "1000:1000"`) – dann braucht es das Cap nicht, aber
+> `./captcha-runtime` muss dem Host-Benutzer gehören.
 
 `/app/models/` wird beim `docker compose build` zusaetzlich mit dem
 Modell aus dem Build-Kontext befuellt (sofern `models/captcha_net.pt`
@@ -93,10 +219,20 @@ Der Container selbst hat `read_only: true` – die oben genannten rw-Mounts
 sind die einzigen beschreibbaren Pfade (zusätzlich zwei `tmpfs` für
 `/tmp` und `/app/.captcha`).
 
+> **SELinux (Fedora/RHEL):** alle vier Mounts tragen in `docker-compose.yml`
+> die Option `:z`. Ohne sie tragen die Host-Dateien ihr SELinux-Label
+> (z.B. `user_home_t`), während der Container-Prozess in `container_t`
+> läuft – SELinux verweigert dann den Zugriff und sim24.py meldet
+> `Kein Benutzername angegeben` bzw. `Permission denied`. `:z` relabelt
+> die Dateien beim Container-Start auf `container_file_t`.
+> Wird `config.json` auf dem Host *ersetzt* (neue inode, z.B. via `sed -i`
+> oder neues Editor-Speichern), ist das Label wieder weg – dann hilft:
+> `docker compose up -d --force-recreate`.
+
 > Hinweis: Wenn du sowohl `config.json` *als auch* `credentials.txt`
 > anlegst, gewinnt `config.json` (Reihenfolge steht in
-> `sim24.py:load_credentials`). Bei beiden gleichzeitig lieber nur
-> *eines* befüllen.
+> `sim24.py:load_credentials`). Enthalten die beiden **verschiedene**
+> Passwörter, probiert sim24.py aber beide durch, bis eines funktioniert.
 
 ## Häufige Befehle
 
@@ -229,3 +365,101 @@ Wer vorher `systemd/install-user-service.sh` benutzt hat:
 
 Die Env-Variablen aus `~/.config/sim24/autobook.env` (falls vorhanden)
 einfach in die neue `.env` übertragen.
+
+## Troubleshooting
+
+### `FEHLER: Kein Benutzername angegeben.`
+
+Der Container startet nicht, weil sim24.py keine Zugangsdaten findet und
+nicht interaktiv nachfragen kann (im Container ist stdin zu → EOFError).
+Seit 2026-12-13 meldet sim24.py in dem Fall zusätzlich eine `WARNUNG`,
+welche Datei nicht lesbar war und warum.
+
+Zwei mögliche Ursachen:
+
+**a) SELinux** – die Bind-Mounts tragen das Label der Host-Datei
+(`user_home_t`), während der Container-Prozess in `container_t` läuft.
+
+```bash
+docker compose run --rm --entrypoint sh sim24 -c 'cat /app/config.json'
+# -> "Permission denied"  = SELinux
+```
+
+Gegenprobe ohne SELinux-Confinement:
+
+```bash
+docker run --rm --security-opt label=disable \
+  -v "$PWD/config.json:/app/config.json:ro" alpine:3 cat /app/config.json
+```
+
+Abhilfe: alle vier Mounts tragen die Option `:z`
+(`./config.json:/app/config.json:ro,z` usw.), danach den Container neu
+erstellen, damit die Labels neu gesetzt werden:
+
+```bash
+docker compose up -d --force-recreate
+```
+
+Nach jedem *Ersetzen* von `config.json`/`credentials.txt` auf dem Host
+(neue inode → neues Label) ist das erneut nötig.
+
+**b) Unix-Dateirechte (DAC)** – die Datei ist `chmod 600` und gehört dem
+Host-Benutzer. Der Container läuft als root mit `cap_drop: ALL` und darf
+ohne `CAP_DAC_OVERRIDE` die Datei nicht lesen. Prüfen:
+
+```bash
+docker run --rm --cap-drop ALL \
+  -v "$PWD/config.json:/c:ro,z" alpine:3 cat /c   # Permission denied = DAC
+```
+
+Abhilfe: `cap_add: DAC_OVERRIDE` in `docker-compose.yml` (ist dort
+bereits gesetzt) oder den Container als Host-Benutzer laufen lassen.
+
+
+### `FEHLER: Login fehlgeschlagen – Benutzername/Passwort pruefen`
+
+Die Zugangsdaten wurden gefunden, sim24 lehnt sie aber ab. Häufigste
+Ursache: ein veraltetes Passwort in einer der Quellen. sim24.py probiert
+alle vollständigen Paare nacheinander durch; wenn keines klappt, hilft
+der Abgleich der Quellen (Ausgabe ohne Klartext-Passwörter):
+
+```bash
+python3 -c "
+import json, re
+h = lambda s: hash(s) % 10**8
+print('config.json    :', h(json.load(open('config.json'))['password']))
+print('credentials.txt:', h(open('credentials.txt').read().strip().split(':', 1)[1]))
+print('.env           :', h(re.search(r'(?m)^SIM24_PASS=(.*)$', open('.env').read()).group(1)))
+"
+```
+
+Stimmen die Zahlen nicht überein, ist eine Quelle veraltet – das
+funktionierende Passwort in alle Quellen kopieren.
+
+### `Login fehlgeschlagen` obwohl 2FA-Secret gesetzt ist
+
+Prüf zuerst die Uhrzeit – der TOTP-Code hängt an der Systemzeit:
+
+```bash
+docker compose run --rm sim24 date
+```
+
+Weicht die Uhr ab, stimmt der errechnete Code nicht. Danach das Secret
+selbst prüfen:
+
+```bash
+docker compose run --rm sim24 python3 /app/sim24.py totp
+# -> 2FA-Code: 123456   (noch 18s gueltig)
+```
+
+Der Code muss mit dem in der Auth-App übereinstimmen (innerhalb von 1–2
+Sekunden kann es schon der nächste sein).
+
+### Der Monitor bucht nicht
+
+Der Button-Polling-Modus setzt voraus, dass sim24 den „Buchen"-Button
+bei Drosselung bzw. freiem Kontingent aktiviert. Im Log steht
+`'Buchen' = nein (Button derzeit deaktiviert – noch Datenvolumen
+vorhanden)` – dann ist schlicht noch Volumen da. Wer unsicher ist, ob
+sim24 den Button zuverlässig aktiviert, wechselt auf `--mode speedtest`
+(siehe `command:`-Block in `docker-compose.yml`).

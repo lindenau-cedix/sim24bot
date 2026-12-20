@@ -1,6 +1,11 @@
 __pycache__/
 __pycache__/*
 credentials.txt
+# Enthalten die sim24-Zugangsdaten im Klartext und sind Docker-Compose
+# bind-mount-Quellen – duerfen nicht ins Repo. Die Vorlagen
+# config.example.json bzw. .env.example bleiben versioniert.
+config.json
+.env
 # Captcha-Archiv: Bild + .conf mit Guess/Ergebnis – enthaelt personenbezogene
 # Captcha-Aufnahmen und darf nicht ins Repo.
 .captcha/

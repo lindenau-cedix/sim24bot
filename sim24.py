@@ -30,14 +30,19 @@ Zugangsdaten (Reihenfolge der Aufloesung):
 from __future__ import annotations
 
 import argparse
+import base64
+import binascii
 import getpass
 import gzip
+import hashlib
+import hmac
 import http.cookiejar
 import io
 import json
 import os
 import re
 import ssl
+import struct
 import subprocess
 import sys
 import time
@@ -66,6 +71,16 @@ DEFAULT_TIMEOUT = 30
 def log(msg: str, *, verbose: bool = True) -> None:
     if verbose:
         print(msg, file=sys.stderr, flush=True)
+
+
+def warn(msg: str) -> None:
+    """Warnung – immer sichtbar, auch ohne --verbose.
+
+    Fuer Probleme, die den Betrieb blockieren (z.B. eine unlesbare
+    Zugangsdaten-Datei im Container): als "log" mit verbose=True waere
+    die Ursache im Normalbetrieb unsichtbar.
+    """
+    print("WARNUNG: " + msg, file=sys.stderr, flush=True)
 
 
 def fail(msg: str, code: int = 1):
@@ -1421,6 +1436,10 @@ def _read_cred_file(p: str) -> tuple[str | None, str | None]:
         line = line.strip()
         if not line or line.startswith("#"):
             continue
+        # Zeilen mit dem 2FA-Secret sind keine Zugangsdaten (siehe
+        # _read_totp_file) und duerfen nicht als user:pass gelesen werden.
+        if re.match(r"(?i)^(?:totp[_-]?secret|totp)\s*[:=]", line):
+            continue
         if ":" in line:
             u, pw = line.split(":", 1)      # Passwort darf ':' enthalten
             return (u.strip(), pw.strip())
@@ -1428,16 +1447,75 @@ def _read_cred_file(p: str) -> tuple[str | None, str | None]:
     return (None, None)
 
 
-def load_credentials(args) -> tuple[str, str]:
-    user = args.user or os.environ.get("SIM24_USER")
-    pw = args.password or os.environ.get("SIM24_PASS")
+def _cred_file_paths(args) -> list[str]:
+    """Alle Dateien, die als Zugangsdaten-Quelle in Frage kommen.
 
+    Reihenfolge = Prioritaet: --config zuerst, dann die Defaults im
+    Arbeitsverzeichnis, dann die Pfade unter ~/.config/sim24/.
+    """
     cfg_paths = []
     if args.config:
         cfg_paths.append(args.config)
     cfg_paths += ["config.json", "credentials.txt",
                   os.path.expanduser("~/.config/sim24/config.json"),
                   os.path.expanduser("~/.config/sim24/credentials.txt")]
+    return cfg_paths
+
+
+def credential_candidates(args) -> list[tuple[str, str]]:
+    """Alle vollstaendigen (user, pw)-Paare aus allen Quellen.
+
+    Reihenfolge = so, wie sie beim Login probiert werden:
+      1. das "gemischte" Paar (Benutzername aus der hoechstpriorisierten
+         Quelle, Passwort aus der naechsten, die eines liefert) – das ist
+         das Paar, das `load_credentials()` auch zurueckgibt, und damit
+         unveraendertes Altverhalten.
+      2. je Quelle das vollstaendige Paar (CLI/Env, config.json,
+         credentials.txt, ~/.config/sim24/...).
+
+    Grund: verschiedene Quellen koennen veraltete Zugangsdaten enthalten.
+    Frueher verdeckte ein vollstaendiges Paar aus der ersten Datei alle
+    anderen still – ein falsches Passwort in config.json hat dann ein
+    korrektes in credentials.txt unerreichbar gemacht. Jetzt werden alle
+    Paare der Reihe nach probiert (siehe do_login()).
+    """
+    env_user = args.user or os.environ.get("SIM24_USER")
+    env_pw = args.password or os.environ.get("SIM24_PASS")
+
+    file_sources: list[tuple[str, str | None, str | None]] = []
+    for p in _cred_file_paths(args):
+        if not p or not os.path.isfile(p):
+            continue
+        try:
+            fu, fp = _read_cred_file(p)
+        except (OSError, ValueError):
+            continue
+        file_sources.append((p, fu, fp))
+
+    # 1) gemischtes Paar (Legacy-Verhalten: hoechste Prioritaet je Feld)
+    mixed_user = env_user
+    mixed_pw = env_pw
+    for _src, fu, fp in file_sources:
+        mixed_user = mixed_user or fu
+        mixed_pw = mixed_pw or fp
+
+    cands: list[tuple[str, str]] = []
+    if mixed_user and mixed_pw:
+        cands.append((mixed_user, mixed_pw))
+    # 2) vollstaendige Paare je Quelle: Env/CLI zuerst, dann die Dateien
+    if env_user and env_pw and (env_user, env_pw) not in cands:
+        cands.append((env_user, env_pw))
+    for _src, fu, fp in file_sources:
+        if fu and fp and (fu, fp) not in cands:
+            cands.append((fu, fp))
+    return cands
+
+
+def load_credentials(args) -> tuple[str, str]:
+    user = args.user or os.environ.get("SIM24_USER")
+    pw = args.password or os.environ.get("SIM24_PASS")
+
+    cfg_paths = _cred_file_paths(args)
     for p in cfg_paths:
         if (not user or not pw) and p and os.path.isfile(p):
             try:
@@ -1446,7 +1524,10 @@ def load_credentials(args) -> tuple[str, str]:
                 pw = pw or fp
                 log(f"Zugangsdaten aus {p}", verbose=args.verbose)
             except (OSError, ValueError) as e:
-                log(f"Konfig {p} unlesbar: {e}", verbose=args.verbose)
+                # Immer melden: eine unlesbare Datei fuehrt sonst
+                # unerklaerlich zu "Kein Benutzername angegeben".
+                warn(f"Zugangsdaten: {p} unlesbar ({e}) – Rechte pruefen "
+                     f"(chmod 600 + UID des Containers beachten).")
 
     if not user:
         try:
@@ -1461,6 +1542,305 @@ def load_credentials(args) -> tuple[str, str]:
     if not user or not pw:
         fail("Benutzername/Passwort fehlen.")
     return user, pw
+
+
+# --------------------------------------------------------------------------- #
+#  2FA / TOTP (RFC 6238)
+# --------------------------------------------------------------------------- #
+# sim24 sichert den Login mit einer Authentifizierungs-App ab: nach dem
+# Passwort fragt sim24 einen zeitbasierten Code (TOTP, 6-stellig, 30-s-Takt,
+# HMAC-SHA1 ueber Base32). Das geheime Shared Secret bekommt man bei der
+# 2FA-Aktivierung im sim24-Portal (als "Schluessel"/"Secret" zum Eintragen
+# in die Auth-App).
+#
+# Bewusst ohne pyotp: der Kern von sim24.py bleibt abhaengigkeitsfrei
+# (nur Standardbibliothek), wie es im README steht.
+#
+# Wo das Secret liegt (Reihenfolge der Aufloesung):
+#   1. --totp-secret <BASE32>
+#   2. Umgebungsvariable SIM24_TOTP_SECRET
+#   3. "totp_secret" (oder "totp": {...}) in config.json
+#   4. Zeile "totp: <BASE32>" in credentials.txt
+#
+# Das Secret wird NIE ausgegeben oder geloggt.
+
+# Feldnamen, die auf einen 2FA-Code hindeuten (Gross-/Kleinschreibung egal).
+TOTP_FIELD_HINTS = (
+    "2fa", "totp", "otp", "mfa", "twofactor", "two-factor", "secondfactor",
+    "authcode", "authenticator", "securitycode", "sicherheitscode",
+    "bestaetigungscode", "einmalcode", "onetimecode",
+)
+
+# Textbausteine, die auf eine 2FA-Seite hindeuten (fuer Felder mit
+# generischem Namen wie "UserLoginType[code]").
+#
+# WICHTIG: "2-faktor"/"zwei-faktor" sind hier bewusst NICHT enthalten –
+# die normale sim24-Login-Seite enthaelt immer den Reiter
+# "Zwei-Faktor-Authentifizierung aktivieren" (das Angebot zur Aktivierung).
+# Mit diesen Stichworten wuerde jede Login-Seite als 2FA-Challenge
+# fehlinterpretiert.
+TOTP_TEXT_HINTS = (
+    "authentifizierungs-app", "authentifizierungsapp", "authenticator",
+    "totp", "bestätigungscode", "bestaetigungscode", "sicherheitscode",
+    "security code", "einmalcode", "one-time code", "one time code", "mfa",
+)
+
+# Feldnamen, die zum Login gehoeren und niemals das 2FA-Feld sind.
+LOGIN_FIELD_NAMES = ("alias", "password", "logindata", "rememberusername",
+                     "msisdn", "email", "zipcode")
+
+
+def _base32_decode(secret: str) -> bytes:
+    """Base32-Secret (wie von der Auth-App angezeigt) -> Bytes.
+
+    Leerzeichen und Bindestriche werden ignoriert, die Padding wird ergaenzt
+    (sim24 zeigt das Secret haeufig ohne "=").
+    """
+    s = re.sub(r"[\s\-]", "", secret or "").upper()
+    if not s:
+        raise ValueError("leeres TOTP-Secret")
+    s += "=" * (-len(s) % 8)
+    try:
+        return base64.b32decode(s, casefold=True)
+    except (ValueError, binascii.Error) as e:
+        raise ValueError(f"TOTP-Secret ist kein gueltiges Base32: {e}") from e
+
+
+def totp_code(secret: str, *, when: float | None = None, digits: int = 6,
+              period: int = 30, algorithm: str = "SHA1") -> str:
+    """TOTP-Code (RFC 6238) aus einem Base32-Secret berechnen.
+
+    `when` ist der Unix-Zeitstempel (Default: jetzt). Der Code gilt fuer
+    `period` Sekunden ab Beginn des aktuellen Zeitfensters; Auth-Apps
+    akzeptieren in der Regel auch das Fenster davor/danach.
+    """
+    key = _base32_decode(secret)
+    digestmod = {"SHA1": hashlib.sha1, "SHA256": hashlib.sha256,
+                 "SHA512": hashlib.sha512}.get(algorithm.upper(), hashlib.sha1)
+    counter = int((time.time() if when is None else when) // period)
+    msg = counter.to_bytes(8, "big")
+    digest = hmac.new(key, msg, digestmod).digest()
+    off = digest[-1] & 0x0F
+    code = (struct.unpack(">I", digest[off:off + 4])[0] & 0x7FFFFFFF)
+    return str(code % (10 ** digits)).zfill(digits)
+
+
+def _read_totp_file(p: str) -> str | None:
+    """TOTP-Secret aus einer Datei lesen (JSON oder Text).
+
+    JSON:  {"totp_secret": "BASE32"}  oder  {"totp": {"secret": "BASE32", ...}}
+    Text:  Zeile "totp: BASE32" bzw. "totp_secret= BASE32"
+
+    Fehler werden NICHT verschluckt: eine unlesbare Datei (z.B. im
+    Docker-Container wegen falscher Rechte) fuehrt sonst zu
+    "Kein 2FA-Secret gefunden", ohne dass man die wahre Ursache sieht.
+    """
+    try:
+        with open(p, encoding="utf-8") as fh:
+            s = fh.read().strip().lstrip("﻿")
+    except OSError as e:
+        warn(f"2FA-Secret: {p} nicht lesbar ({e.strerror or e}) – "
+             f"Rechte pruefen (chmod 600 + UID des Containers beachten).")
+        return None
+    if not s:
+        return None
+    if s[:1] in "{[":
+        try:
+            cfg = json.loads(s)
+        except ValueError as e:
+            warn(f"2FA-Secret: {p} ist kein gueltiges JSON ({e}) – "
+                 f"Datei pruefen.")
+            return None
+        if not isinstance(cfg, dict):
+            return None
+        val = cfg.get("totp_secret") or cfg.get("totp")
+        if isinstance(val, dict):
+            val = val.get("secret")
+        if isinstance(val, str) and val.strip():
+            return val.strip()
+        return None
+    for line in s.splitlines():
+        m = re.match(r"(?i)^\s*(?:totp[_-]?secret|totp)\s*[:=]\s*(\S+)\s*$",
+                     line)
+        if m:
+            return m.group(1)
+    return None
+
+
+def resolve_totp_secret(args) -> str | None:
+    """2FA-Secret aufloesen: CLI > Env > Dateien (wie bei den Zugangsdaten).
+
+    Rueckgabe: das Base32-Secret oder None (dann wird kein 2FA-Code
+    gesendet – der Login laeuft wie bisher).
+    """
+    cli = getattr(args, "totp_secret", None)
+    if cli and cli.strip():
+        return cli.strip()
+    env = os.environ.get("SIM24_TOTP_SECRET", "").strip()
+    if env:
+        return env
+    for p in _cred_file_paths(args):
+        if not p or not os.path.isfile(p):
+            continue
+        sec = _read_totp_file(p)
+        if sec:
+            log(f"2FA-Secret aus {p}", verbose=getattr(args, "verbose", False))
+            return sec
+    return None
+
+
+def _totp_digit_field(name: str) -> tuple[str, int] | None:
+    """'totpCode_digit_3' -> ('totpCode', 3); sonst None.
+
+    sim24 nutzt fuer den 2FA-Code ein PIN-Widget: sichtbare Felder
+    "totpCode_digit_1" ... "totpCode_digit_6" und ein verstecktes
+    Sammelfeld "totpCode" (das data-target des Widgets), in das die
+    Ziffern zusammengefuehrt werden.
+    """
+    m = re.match(r"^(.+?)[_-]digit[_-]?(\d+)$", name or "", re.I)
+    if not m:
+        return None
+    return m.group(1), int(m.group(2))
+
+
+def find_totp_field(form: HtmlForm) -> str | None:
+    """Name des Eingabefelds fuer den 2FA-Code in einem Formular.
+
+    Bevorzugt ein Feld, dessen Name/ID auf 2FA hindeutet. Captcha- und
+    Token-Felder werden uebersprungen. Bei PIN-Widgets wird das
+    Sammelfeld ("totpCode") bevorzugt gegenueber den einzelnen
+    Ziffern-Feldern ("totpCode_digit_1" ...).
+    """
+    cands: list[str] = []
+    for name, meta in form.field_meta.items():
+        hay = (name + " " + (meta.get("id") or "")).lower()
+        if "captcha" in hay or "token" in hay:
+            continue
+        if any(k in hay for k in TOTP_FIELD_HINTS):
+            if meta.get("type") in ("text", "tel", "number", "password",
+                                    None, ""):
+                cands.append(name)
+    for n in cands:
+        if _totp_digit_field(n) is None:
+            return n
+    return cands[0] if cands else None
+
+
+def _is_login_form(form: HtmlForm) -> bool:
+    """True, wenn das Formular Benutzername-/Passwortfelder enthaelt."""
+    for n in form.fields:
+        low = n.lower()
+        if "alias" in low or "password" in low:
+            return True
+    return False
+
+
+def find_totp_form(page: PageParser,
+                    html: str = "") -> tuple[HtmlForm, str] | None:
+    """Formular + Feldname, falls die Seite einen 2FA-Schritt enthaelt.
+
+    Primaer wird das Feld ueber den Namen erkannt. Der Fallback (Textsuche
+    + genau ein leeres sichtbares Textfeld) gilt NUR fuer Formulare, die
+    keine Login-Felder enthalten – sonst wuerde die normale sim24-
+    Login-Seite (die immer den Reiter "Zwei-Faktor-Authentifizierung
+    aktivieren" mitbringt) als 2FA-Challenge fehlinterpretiert und das
+    Benutzername-Feld als Code-Feld missverstanden.
+    """
+    for f in page.forms:
+        name = find_totp_field(f)
+        if name:
+            return f, name
+    if html and any(k in html.lower() for k in TOTP_TEXT_HINTS):
+        for f in page.forms:
+            if _is_login_form(f):
+                continue
+            cands = [n for n, m in f.field_meta.items()
+                     if m.get("type") in ("text", "tel", "number")
+                     and not f.fields.get(n)
+                     and "token" not in n.lower()
+                     and "captcha" not in n.lower()
+                     and not any(x in n.lower() for x in LOGIN_FIELD_NAMES)]
+            if len(cands) == 1:
+                return f, cands[0]
+    return None
+
+
+def _totp_form_url(base_url: str, form: HtmlForm) -> str:
+    """Ziel-URL des 2FA-Formulars bestimmen."""
+    action = (form.action or "").strip()
+    if action:
+        return urllib.parse.urljoin(base_url, action)
+    # Formular ohne action-Attribut: beim Login-Formular das bekannte
+    # POST-Ziel nehmen, sonst die aktuelle Seite.
+    if any("alias" in n.lower() for n in form.fields):
+        return LOGIN_CHECK
+    return base_url
+
+
+def submit_totp_step(sess: Session, resp: Response, secret: str, user: str,
+                     pw: str, verbose: bool) -> Response | None:
+    """2FA-Schritt ausfuehren, falls die Antwort einen enthaelt.
+
+    Berechnet den TOTP-Code, schickt ihn mit dem Formular ab und gibt die
+    neue Antwort zurueck. Rueckgabe None = die Antwort enthielt keinen
+    2FA-Schritt (dann bleibt alles wie vorher).
+    """
+    page = parse_page(resp.text)
+    found = find_totp_form(page, resp.text)
+    if not found:
+        return None
+    form, field = found
+    try:
+        code = totp_code(secret)
+    except ValueError as e:
+        log(f"      2FA: {e}", verbose=True)
+        return None
+    log(f"      2FA-Schritt erkannt (Feld '{field}') – sende TOTP-Code ...",
+        verbose=True)
+
+    data = dict(form.fields)
+    data[field] = code
+    # PIN-Widget: die sichtbaren Einzelziffern-Felder zusaetzlich fuellen
+    # (sim24 traegt den Code im versteckten Sammelfeld "totpCode", aber
+    # die Einzelfelder mitzuschicken schadet nicht).
+    for name in list(form.fields):
+        d = _totp_digit_field(name)
+        if not d:
+            continue
+        _base, idx = d
+        if 1 <= idx <= len(code):
+            data[name] = code[idx - 1]
+    # Bekannte Zugangsdaten nicht leer mitschicken: das Formular wird nach
+    # dem Passwort ohne Passwortwert neu gerendert.
+    for name in list(data):
+        if data[name]:
+            continue
+        low = name.lower()
+        if "alias" in low:
+            data[name] = user
+        elif "password" in low:
+            data[name] = pw
+    # Submit-Button mitschicken, falls das Formular einen hat.
+    for b in form.buttons:
+        if b.get("name"):
+            data.setdefault(b["name"], b.get("value") or "")
+            break
+    # Evtl. verlangt die 2FA-Seite zusaetzlich ein Captcha.
+    cap_img = find_captcha_image(page)
+    if cap_img and cap_img.get("src"):
+        cap_field = guess_captcha_field(form)
+        if cap_field and cap_field != field:
+            cap_url = urllib.parse.urljoin(resp.url or LOGIN_PAGE,
+                                           cap_img["src"])
+            cap = sess.get(cap_url, referer=resp.url or LOGIN_PAGE,
+                           tag="totp_captcha_img")
+            ctype = cap.headers.get("Content-Type", "image/png")
+            data[cap_field] = show_captcha(cap.body, ctype, verbose,
+                                           label="2FA Captcha")
+
+    url = _totp_form_url(resp.url or LOGIN_PAGE, form)
+    return sess.post(url, data, referer=resp.url or LOGIN_PAGE,
+                     tag="login_totp")
 
 
 # --------------------------------------------------------------------------- #
@@ -1508,13 +1888,310 @@ def is_logged_in(sess: Session, resp: Response) -> bool:
     t = resp.text.lower()
     if "userlogintype[alias]" in t:
         return False
+    # Die 2FA-Seite enthaelt zwar "logout" (Logout-Timer-Div), der Login
+    # ist aber noch nicht abgeschlossen. Deshalb: solange ein 2FA-Formular
+    # auf der Seite steht, ist man NICHT eingeloggt.
+    if find_totp_form(parse_page(resp.text), resp.text) is not None:
+        return False
     if "logout" in t or "abmelden" in t:
         return True
     return False
 
 
+# --------------------------------------------------------------------------- #
+#  Login-Session dauerhaft halten (Cookie-Persistenz + Gueltigkeitspruefung)
+# --------------------------------------------------------------------------- #
+# sim24-Anmeldungen sind reine Cookies (sw_LGN, Bestandskunde, _SID, ...).
+# Solange der Server die Session nicht verwirft, reicht es, den Cookiejar
+# weiterzuverwenden. Ein erneuter Login kostet nicht nur Zeit – sim24 zeigt
+# bei "verdaechtigen" Logins zusaetzlich ein Captcha. Ein Login pro
+# Monitor-Tick wuerde also genau das Captcha-Fenster aufreissen, das wir
+# vermeiden wollen.
+#
+# Deshalb drei Regeln:
+#   1. Der Monitor haelt EINE Session (Cookiejar) fuer die gesamte Laufzeit.
+#   2. Neu angemeldet wird nur, wenn der Server die Session tatsaechlich
+#      verworfen hat – erkennbar daran, dass die geholte Seite wieder das
+#      Login-Formular zeigt (der Server ist die Quelle der Wahrheit, nicht
+#      das Cookie im Cookiejar).
+#   3. Die Cookies werden zusaetzlich auf Platte gesichert, damit auch ein
+#      Neustart von Prozess/Container die Anmeldung nicht unnoetig verliert.
+SESSION_COOKIE_FILENAME = "cookies.json"
+
+
+def session_cookie_file(args=None) -> str | None:
+    """Pfad der Datei, in der die Session-Cookies persistiert werden.
+
+    Reihenfolge:
+      1. ``--cookie-file`` bzw. ``SIM24_COOKIE_FILE`` (explizit gewaehlt)
+      2. ``<Verzeichnis von sim24.py>/captcha-runtime/`` – im Docker-Setup
+         das gemountete Volume, bleibt also ueber Container-Neustarts weg
+      3. ``~/.config/sim24/``
+      4. ``/tmp/`` (ueberlebt nur Prozess-Neustarts)
+
+    ``None`` bedeutet: keine Persistenz – die Session gilt dann nur fuer
+    den laufenden Prozess.
+    """
+    explicit = (getattr(args, "cookie_file", None)
+                or os.environ.get("SIM24_COOKIE_FILE"))
+    if explicit:
+        explicit = str(explicit).strip()
+        if explicit.lower() in ("0", "off", "none", "false"):
+            return None
+        return os.path.abspath(os.path.expanduser(explicit))
+    if getattr(args, "no_persist_session", False):
+        return None
+    here = os.path.dirname(os.path.abspath(__file__))
+    for path in (
+        os.path.join(here, "captcha-runtime", SESSION_COOKIE_FILENAME),
+        os.path.expanduser("~/.config/sim24/" + SESSION_COOKIE_FILENAME),
+        os.path.join("/tmp", "sim24-" + SESSION_COOKIE_FILENAME),
+    ):
+        folder = os.path.dirname(path)
+        try:
+            os.makedirs(folder, exist_ok=True)
+            probe = os.path.join(folder, ".sim24_write_test")
+            with open(probe, "w") as fh:
+                fh.write("")
+            os.remove(probe)
+            return path
+        except OSError:
+            continue
+    return None
+
+
+def _cookie_to_dict(c) -> dict:
+    return {
+        "name": c.name,
+        "value": c.value,
+        "domain": c.domain,
+        "path": c.path,
+        "secure": bool(c.secure),
+        "expires": c.expires,
+        "version": c.version,
+        "port": c.port,
+        "port_specified": bool(c.port_specified),
+        "domain_specified": bool(c.domain_specified),
+        "domain_initial_dot": bool(c.domain_initial_dot),
+        "path_specified": bool(c.path_specified),
+        "rest": dict(getattr(c, "_rest", {}) or {}),
+    }
+
+
+def save_session_cookies(sess: Session, path: str) -> bool:
+    """Cookiejar als JSON sichern (inkl. Session-Cookies ohne Ablaufdatum).
+
+    Wichtig: ``http.cookiejar.MozillaCookieJar`` wuerde Session-Cookies
+    (z.B. ``_SID``) verwerfen – gerade die sind aber die eigentliche
+    Anmeldung. Deshalb eigenes JSON-Format: ``{"cookies": [...]}``.
+
+    Ist der Inhalt unveraendert, wird nicht neu geschrieben (der Monitor
+    ruft das nach jedem Poll-Tick auf).
+    """
+    try:
+        items = [_cookie_to_dict(c) for c in sess.jar]
+        payload = json.dumps({"cookies": items}, indent=1) + "\n"
+        try:
+            with open(path) as fh:
+                if fh.read() == payload:
+                    return True        # nichts geaendert -> nichts zu tun
+        except OSError:
+            pass
+        tmp = f"{path}.tmp"
+        with open(tmp, "w") as fh:
+            fh.write(payload)
+        os.chmod(tmp, 0o600)
+        os.replace(tmp, path)
+        return True
+    except (OSError, TypeError, ValueError) as e:
+        log(f"Session-Cookies nicht gesichert ({e}).", verbose=True)
+        return False
+
+
+def load_session_cookies(sess: Session, path: str) -> int:
+    """Gesicherte Cookies in den Cookiejar zurueckspielen.
+
+    Rueckgabe: Anzahl der geladenen Cookies (0 = keine Datei/keine Cookies).
+    """
+    try:
+        with open(path) as fh:
+            data = json.load(fh)
+    except FileNotFoundError:
+        return 0
+    except (OSError, ValueError) as e:
+        log(f"Session-Cookie-Datei nicht lesbar ({e}).", verbose=True)
+        return 0
+    items = data.get("cookies") if isinstance(data, dict) else data
+    if not isinstance(items, list):
+        return 0
+    n = 0
+    for it in items:
+        if not isinstance(it, dict) or not it.get("name"):
+            continue
+        expires = it.get("expires")
+        try:
+            expires = float(expires) if expires is not None else None
+        except (TypeError, ValueError):
+            expires = None
+        try:
+            c = http.cookiejar.Cookie(
+                version=int(it.get("version") or 0),
+                name=it["name"],
+                value=it.get("value") or "",
+                port=it.get("port"),
+                port_specified=bool(it.get("port_specified")),
+                domain=it.get("domain") or "",
+                domain_specified=bool(it.get("domain_specified")),
+                domain_initial_dot=bool(it.get("domain_initial_dot")),
+                path=it.get("path") or "/",
+                path_specified=bool(it.get("path_specified", True)),
+                secure=bool(it.get("secure")),
+                expires=expires,
+                discard=expires is None,
+                comment=None,
+                comment_url=None,
+                rest=dict(it.get("rest") or {}),
+            )
+        except (TypeError, ValueError):
+            continue
+        sess.jar.set_cookie(c)
+        n += 1
+    return n
+
+
+AUTH_COOKIE_NAMES = ("sw_TKN", "sw_LGN", "Bestandskunde")
+
+
+def clear_auth_cookies(sess: Session) -> None:
+    """Auth-Cookies aus dem Cookiejar entfernen (vor einem echten Relogin).
+
+    Grund: `is_logged_in()` wertet auch die Cookies im Jar aus. Haette der
+    Server die Session verworfen, stehen die alten Auth-Cookies aber noch
+    im Jar – ein *gescheiterter* Relogin wuerde dadurch faelschlich als
+    Erfolg durchgehen. Deshalb vor dem Anmelden die Auth-Cookies rauswerfen;
+    die Session-Kennung (`_SID`) bleibt erhalten (der Server vergibt beim
+    Login ohnehin eine neue).
+    """
+    for c in list(sess.jar):
+        if c.name in AUTH_COOKIE_NAMES:
+            try:
+                sess.jar.clear(c.domain, c.path, c.name)
+            except KeyError:
+                pass
+
+
+def page_is_login_page(html: str, url: str | None = None) -> bool:
+    """Zeigt die Antwort das (unauthentifizierte) Login-Formular?
+
+    Das ist das verlaesslichste Signal fuer "die Session ist weg": sim24
+    leitet unauthentifizierte Zugriffe auf die Login-Seite um, und nur dort
+    gibt es die Felder ``UserLoginType[alias]``/``[password]``.
+    """
+    t = html.lower()
+    if "userlogintype[alias]" in t or "userlogintype[password]" in t:
+        return True
+    if url:
+        path = urllib.parse.urlparse(url).path.lower()
+        if path in ("", "/") or "login" in path:
+            # Nur mit weiteren Anzeichen – die Startseite "/" ist mehrdeutig.
+            if "password" in t and ("anmeld" in t or "login" in t):
+                return True
+    return False
+
+
+def session_is_valid(resp: Response) -> bool:
+    """Ist die Session laut Server noch gueltig?
+
+    Der Server ist die Quelle der Wahrheit: ein Cookie im Cookiejar kann
+    laengst vom Server invalidiert worden sein (Session-Timeout, Logout,
+    Cookie-Rotation). Deshalb zaehlt die *gerenderte Seite*: zeigt sie das
+    Login-Formular oder einen 2FA-Schritt, ist die Session nicht (mehr)
+    brauchbar.
+    """
+    html = resp.text
+    if page_is_login_page(html, resp.url):
+        return False
+    # 2FA-Seite: der Login ist unvollstaendig -> auch keine gueltige Session.
+    if find_totp_form(parse_page(html), html) is not None:
+        return False
+    return True
+
+
+class LoginKeeper:
+    """Haelt eine sim24-Anmeldung so lange wie moeglich am Leben.
+
+    - Der Cookiejar wird ueber die gesamte Laufzeit wiederverwendet: kein
+      Login pro Monitor-Tick, kein Captcha pro Tick.
+    - Neu angemeldet wird nur, wenn der Server die Session verworfen hat
+      (die geholte Seite zeigt wieder das Login-Formular).
+    - Die Cookies werden zusaetzlich auf Platte gesichert, damit ein
+      Neustart von Prozess/Container die Anmeldung nicht verliert.
+    """
+
+    def __init__(self, args, user: str, pw: str,
+                 candidates: list[tuple[str, str]] | None = None,
+                 totp_secret: str | None = None,
+                 sess: Session | None = None,
+                 force_login: bool = False):
+        self.args = args
+        self.verbose = bool(getattr(args, "verbose", False))
+        self.user = user
+        self.pw = pw
+        self.candidates = candidates
+        self.totp_secret = totp_secret
+        self.force_login = bool(force_login)
+        self.sess = sess if sess is not None else Session(
+            verbose=self.verbose,
+            dump_dir=getattr(args, "dump", None),
+            insecure=getattr(args, "insecure", False),
+        )
+        self.cookie_file = session_cookie_file(args)
+        self.logins = 0
+        self.relogins = 0
+        if self.cookie_file:
+            n = load_session_cookies(self.sess, self.cookie_file)
+            if n:
+                log(f"{n} gespeicherte Session-Cookies geladen "
+                    f"({self.cookie_file}).", verbose=True)
+
+    # -- Cookies sichern --------------------------------------------------
+    def save(self) -> None:
+        if self.cookie_file:
+            save_session_cookies(self.sess, self.cookie_file)
+
+    # -- Anmeldung --------------------------------------------------------
+    def login(self) -> None:
+        """Meldet an (bzw. meldet neu an) und sichert die Cookies."""
+        # Alte Auth-Cookies rauswerfen, damit ein gescheiterter Login nicht
+        # durch die Reste der alten Session als Erfolg durchgeht.
+        clear_auth_cookies(self.sess)
+        do_login(self.sess, self.user, self.pw, self.verbose,
+                 candidates=self.candidates, totp_secret=self.totp_secret)
+        self.logins += 1
+        if self.logins > 1:
+            self.relogins += 1
+        self.save()
+
+    def ensure_page(self) -> Response:
+        """Nachbuchseite holen und dabei eine gueltige Session sicherstellen.
+
+        Ist die vorhandene Session noch gueltig, wird sie einfach weiter
+        benutzt (kein Login, kein Captcha). Nur wenn der Server sie
+        verworfen hat, wird neu angemeldet und die Seite erneut geholt.
+        """
+        if not self.force_login:
+            r = fetch_gprs(self.sess)
+            if session_is_valid(r):
+                return r
+            log("Session ist nicht mehr gueltig – melde mich neu an ...",
+                verbose=True)
+        self.login()
+        return fetch_gprs(self.sess)
+
+
 def _login_attempt(sess: Session, user: str, pw: str,
-                   verbose: bool) -> tuple[Response, bool]:
+                   verbose: bool,
+                   totp_secret: str | None = None) -> tuple[Response, bool]:
     """Ein einzelner Login-Durchlauf inkl. evtl. Captcha.
 
     Rueckgabe: (letzte Antwort, captcha_gesehen). Wirft KEIN fail() bei
@@ -1537,19 +2214,25 @@ def _login_attempt(sess: Session, user: str, pw: str,
     login_overrides = {}
     if cap_img and cap_img.get("src"):
         captcha_seen = True
-        cap_url = urllib.parse.urljoin(LOGIN_PAGE, cap_img["src"])
-        log("      Login-Captcha erkannt, lade Bild ...", verbose=True)
-        cap = sess.get(cap_url, referer=LOGIN_PAGE, tag="login_captcha_img")
-        ctype = cap.headers.get("Content-Type", "image/png")
-        answer = show_captcha(cap.body, ctype, verbose, label="Login Captcha")
-        field = guess_captcha_field(page.forms[0]) if page.forms else None
-        if field:
-            login_overrides[field] = answer
-        # CSRF-Token und Captcha muessen im selben Formular sein – wir holen
-        # die Seite neu, um ein frisches Token zu bekommen, falls das alte
-        # nach dem Captcha ungueltig wurde.
+        # CSRF-Token und Captcha muessen aus derselben Seiten-Renderung
+        # stammen: sim24 vergibt bei JEDEM Reload ein neues Captcha (eigene
+        # "n="-ID). Deshalb erst die Seite neu laden (frisches Token) und
+        # DANACH das Bild dieser Seite holen und loesen. Vorher (Bild
+        # loesen, dann Seite neu laden) war der Guess immer fuer ein
+        # bereits ersetztes Captcha – der Login scheiterte dann grundsaetzlich.
         r = sess.get(LOGIN_PAGE, tag="login_page_after_captcha")
         token = extract_token(r.text)
+        page = parse_page(r.text)
+        cap_img = find_captcha_image(page)
+        if cap_img and cap_img.get("src"):
+            cap_url = urllib.parse.urljoin(LOGIN_PAGE, cap_img["src"])
+            log("      Login-Captcha erkannt, lade Bild ...", verbose=True)
+            cap = sess.get(cap_url, referer=LOGIN_PAGE, tag="login_captcha_img")
+            ctype = cap.headers.get("Content-Type", "image/png")
+            answer = show_captcha(cap.body, ctype, verbose, label="Login Captcha")
+            field = guess_captcha_field(page.forms[0]) if page.forms else None
+            if field:
+                login_overrides[field] = answer
 
     data = {
         "UserLoginType[alias]": user,
@@ -1558,6 +2241,13 @@ def _login_attempt(sess: Session, user: str, pw: str,
         "UserLoginType[_token]": token,
     }
     data.update(login_overrides)
+    # 2FA, Variante A: sim24 verlangt den Code schon im Login-Formular.
+    if totp_secret:
+        found = find_totp_form(page, r.text)
+        if found:
+            data[found[1]] = totp_code(totp_secret)
+            log(f"      2FA-Feld im Login-Formular erkannt "
+                f"('{found[1]}') – TOTP-Code wird mitgeschickt.", verbose=True)
     r = sess.post(LOGIN_CHECK, data, referer=LOGIN_PAGE, tag="login_check")
 
     # sim24 schickt das Auth-Cookie teils erst auf der Redirect-Zielseite,
@@ -1572,6 +2262,23 @@ def _login_attempt(sess: Session, user: str, pw: str,
             log("      Login 302 erhalten, folge Redirect zur Pruefung ...",
                 verbose=True)
             r = sess.get(target, referer=LOGIN_PAGE, tag="login_redirect_follow")
+
+    # 2FA, Variante B: sim24 fragt den Code in einem eigenen Formular ab
+    # (POST /login/2fa_check). Entscheidend ist das Vorhandensein des
+    # 2FA-Formulars – NICHT is_logged_in(): die 2FA-Seite enthaelt im
+    # Logout-Timer das Wort "logout" und wuerde sonst als "eingeloggt"
+    # gelten, obwohl der Login noch unvollstaendig ist.
+    if totp_secret:
+        for _attempt in range(3):
+            r_totp = submit_totp_step(sess, r, totp_secret, user, pw, verbose)
+            if r_totp is None:
+                break
+            r = r_totp
+            # Code abgelehnt? Dann steht das 2FA-Formular weiterhin da.
+            if find_totp_form(parse_page(r.text), r.text) is None:
+                break
+            log("      2FA-Code abgelehnt – neuer Code, neuer Versuch ...",
+                verbose=True)
 
     # Nach dem POST: evtl. nochmal Captcha (sim24 zeigt es manchmal NACH dem
     # ersten Fehlversuch).
@@ -1600,6 +2307,12 @@ def _login_attempt(sess: Session, user: str, pw: str,
                 "UserLoginType[_token]": token2,
             }
             data2.update(login_overrides2)
+            # 2FA, Variante A: auch im Captcha-Retry den Code mitschicken,
+            # falls die Seite ihn verlangt.
+            if totp_secret:
+                found2 = find_totp_form(page2, r.text)
+                if found2:
+                    data2[found2[1]] = totp_code(totp_secret)
             r = sess.post(LOGIN_CHECK, data2, referer=LOGIN_PAGE,
                           tag="login_check_retry")
             # Auch nach dem Captcha-Retry: ggf. dem 302 folgen, damit
@@ -1614,18 +2327,35 @@ def _login_attempt(sess: Session, user: str, pw: str,
                         verbose=True)
                     r = sess.get(target2, referer=LOGIN_PAGE,
                                  tag="login_redirect_follow_retry")
+            # 2FA, Variante B: auch nach dem Captcha-Retry kann noch ein
+            # 2FA-Schritt kommen.
+            if totp_secret and not is_logged_in(sess, r):
+                r_totp2 = submit_totp_step(sess, r, totp_secret, user, pw,
+                                           verbose)
+                if r_totp2 is not None:
+                    r = r_totp2
 
     return r, captcha_seen
 
 
-def do_login(sess: Session, user: str, pw: str, verbose: bool) -> Response:
+def _login_pair(sess: Session, user: str, pw: str,
+                verbose: bool,
+                totp_secret: str | None = None) -> tuple[Response | None, bool]:
+    """Login mit genau einem (Benutzername, Passwort)-Paar.
+
+    Rueckgabe: (erfolgreiche Antwort oder None, ob ein Captcha im Spiel
+    war). Wirft bewusst KEIN fail() – die aufrufende Funktion entscheidet,
+    ob ein weiteres Paar probiert wird.
+    """
     # War ein Captcha im Spiel und ist die OCR aktiv, lohnt sich ein erneuter
     # Versuch mit frischem Captcha (eine OCR-Lesung kann danebenliegen). Ohne
     # Captcha bzw. ohne OCR bleibt es beim bisherigen Ein-Versuch-Verhalten.
     attempts = captcha_ocr_attempts()
     r = None
+    captcha_any = False
     for i in range(1, attempts + 1):
-        r, captcha_seen = _login_attempt(sess, user, pw, verbose)
+        r, captcha_seen = _login_attempt(sess, user, pw, verbose, totp_secret)
+        captcha_any = captcha_any or captcha_seen
         logged_in = is_logged_in(sess, r)
         # Bewertung des soeben in _login_attempt -> show_captcha archivierten
         # Captchas: Wenn der Login klappt, war das Captcha (sofern eins im Spiel
@@ -1635,16 +2365,59 @@ def do_login(sess: Session, user: str, pw: str, verbose: bool) -> Response:
             _mark_last_captcha_correct(logged_in)
         if logged_in:
             log("      Login OK.", verbose=True)
-            return r
+            return r, captcha_any
         if not (captcha_seen and i < attempts):
             break
         log(f"      Login fehlgeschlagen (Captcha evtl. falsch) – neuer "
             f"Versuch {i + 1}/{attempts} mit frischem Captcha ...", verbose=True)
         time.sleep(1)
+    return None, captcha_any
 
-    fail("Login fehlgeschlagen – Benutzername/Passwort pruefen "
-         "(sw_TKN nicht gesetzt).")
-    return r  # unerreichbar (fail() beendet den Prozess)
+
+def do_login(sess: Session, user: str, pw: str, verbose: bool,
+             candidates: list[tuple[str, str]] | None = None,
+             totp_secret: str | None = None) -> Response:
+    """Einloggen; optional weitere Zugangsdaten-Paare als Fallback.
+
+    `candidates` (siehe credential_candidates()) enthaelt alternative
+    (Benutzername, Passwort)-Paare aus anderen Quellen. Sie werden
+    probiert, falls das erste Paar nicht funktioniert – so verdeckt ein
+    veraltetes Passwort in config.json nicht mehr ein korrektes in
+    credentials.txt (oder umgekehrt).
+
+    `totp_secret` (Base32) aktiviert die 2FA-Stufe: sim24 fragt dann
+    zeitbasierten Code ab, den sim24.py selbst berechnet.
+    """
+    pairs: list[tuple[str, str]] = [(user, pw)]
+    for c in (candidates or []):
+        if c and c not in pairs:
+            pairs.append(c)
+    last_captcha = False
+
+    for idx, (u, p) in enumerate(pairs):
+        r, captcha_any = _login_pair(sess, u, p, verbose, totp_secret)
+        if r is not None:
+            return r
+        last_captcha = last_captcha or captcha_any
+        if idx + 1 < len(pairs):
+            log(f"      Login fehlgeschlagen – versuche naechste "
+                f"Zugangsdaten-Quelle ({len(pairs) - idx - 1} weitere) ...",
+                verbose=True)
+
+    # Fehlermeldung so praezise wie moeglich: ein fehlgeschlagener Login
+    # mit Captcha im Spiel ist fast immer eine Fehl-OCR, nicht ein
+    # falsches Passwort.
+    msg = "Login fehlgeschlagen – "
+    if last_captcha:
+        msg += ("vermutlich wurde das Captcha nicht richtig erkannt (OCR) "
+                "oder das Passwort ist falsch; ")
+    if totp_secret:
+        msg += ("2FA ist aktiv: Secret/Code pruefen und die Uhrzeit des "
+                "Containers kontrollieren (docker compose run --rm sim24 date)")
+    else:
+        msg += "Benutzername/Passwort pruefen"
+    fail(msg)
+    return None  # unerreichbar (fail() beendet den Prozess)
 
 
 def fetch_gprs(sess: Session) -> Response:
@@ -1685,6 +2458,8 @@ def booking_state_text(state: str) -> str:
         return "JA"
     if state == "disabled":
         return "nein (Button derzeit deaktiviert – noch Datenvolumen vorhanden)"
+    if state == "logged_out":
+        return "nein (Session abgelaufen)"
     return "nein/unklar"
 
 
@@ -2067,8 +2842,15 @@ def run_booking_loop(sess: Session, args, *,
 
 def do_book(sess: Session, args) -> int:
     user, pw = load_credentials(args)
-    do_login(sess, user, pw, args.verbose)
-    _ok, rc = run_booking_loop(sess, args)
+    keeper = LoginKeeper(args, user, pw,
+                         candidates=credential_candidates(args),
+                         totp_secret=resolve_totp_secret(args), sess=sess,
+                         force_login=getattr(args, "force_login", False))
+    # ensure_page() stellt sicher, dass eine gueltige Session vorliegt
+    # (neu angemeldet wird nur, wenn sim24 die Session verworfen hat).
+    keeper.ensure_page()
+    _ok, rc = run_booking_loop(keeper.sess, args)
+    keeper.save()
     return rc
 
 
@@ -2137,8 +2919,11 @@ def _dump_candidates(page: PageParser) -> None:
 
 def do_status(sess: Session, args) -> int:
     user, pw = load_credentials(args)
-    do_login(sess, user, pw, args.verbose)
-    r = fetch_gprs(sess)
+    keeper = LoginKeeper(args, user, pw,
+                         candidates=credential_candidates(args),
+                         totp_secret=resolve_totp_secret(args), sess=sess,
+                         force_login=getattr(args, "force_login", False))
+    r = keeper.ensure_page()
     page = parse_page(r.text)
     print("Datenstatus:", describe_status(r.text))
     print("Nachbuchen moeglich:", booking_state_text(booking_state(page)))
@@ -2147,9 +2932,31 @@ def do_status(sess: Session, args) -> int:
     return 0
 
 
+def do_totp(args) -> int:
+    """Aktuellen 2FA-Code ausgeben (Diagnose des Secrets)."""
+    secret = resolve_totp_secret(args)
+    if not secret:
+        fail("Kein 2FA-Secret gefunden – setze --totp-secret, "
+             "SIM24_TOTP_SECRET oder 'totp_secret' in der config.json.")
+    try:
+        code = totp_code(secret)
+    except ValueError as e:
+        fail(f"2FA-Secret unbrauchbar: {e}")
+        return 1
+    left = 30 - int(time.time() % 30)
+    print(f"2FA-Code: {code}   (noch {left}s gueltig)")
+    return 0
+
+
 def do_login_only(sess: Session, args) -> int:
     user, pw = load_credentials(args)
-    do_login(sess, user, pw, args.verbose)
+    keeper = LoginKeeper(args, user, pw,
+                         candidates=credential_candidates(args),
+                         totp_secret=resolve_totp_secret(args), sess=sess,
+                         force_login=getattr(args, "force_login", False))
+    # ensure_page() meldet nur dann an, wenn die Session (aus der
+    # Cookie-Datei oder dem laufenden Prozess) nicht mehr gilt.
+    keeper.ensure_page()
     # Zeige den ersten verfuegbaren Auth-Cookie. sim24 hat den Namen von
     # `sw_TKN` auf `sw_LGN` umgestellt; damit eine Diagnose nicht jedes Mal
     # `n/a` ausgibt, suchen wir der Reihe nach alle bekannten Namen.
@@ -2163,7 +2970,8 @@ def do_login_only(sess: Session, args) -> int:
     return 0
 
 
-def wait_for_booking(sess: Session, *, timeout: float | None, delay: float) -> str:
+def wait_for_booking(sess: Session, *, timeout: float | None, delay: float,
+                      first_resp: Response | None = None) -> str:
     """Laedt die Nachbuchseite wiederholt neu, bis 'Buchen' aktiv ist.
 
     sim24 schaltet den Button nach einer Drosselung manchmal erst verzoegert frei
@@ -2171,7 +2979,12 @@ def wait_for_booking(sess: Session, *, timeout: float | None, delay: float) -> s
     Diese Funktion refresht die Seite, bis `booking_state` `active` meldet oder das
     Zeitbudget `timeout` aufgebraucht ist. `timeout=None` wartet ohne Zeitlimit.
 
-    Rueckgabe: der zuletzt gesehene Zustand (`active`, `disabled` oder `unknown`).
+    `first_resp` ist eine bereits geholte Antwort derselben Seite – sie spart
+    einen Request, wenn der Aufrufer die Seite direkt davor schon geladen hat.
+
+    Rueckgabe: der zuletzt gesehene Zustand (`active`, `disabled`, `unknown`
+    oder `logged_out` – letzteres heisst: die Session ist waehrend des
+    Wartens abgelaufen, der Aufrufer soll neu anmelden).
     Netzfehler werden zur Behandlung an den Aufrufer weitergereicht.
     """
     deadline = None if timeout is None else time.monotonic() + max(0.0, timeout)
@@ -2180,7 +2993,14 @@ def wait_for_booking(sess: Session, *, timeout: float | None, delay: float) -> s
     state = "unknown"
     while True:
         attempt += 1
-        r = fetch_gprs(sess)
+        if attempt == 1 and first_resp is not None:
+            r = first_resp
+        else:
+            r = fetch_gprs(sess)
+        # Session unterwegs abgelaufen? Dann bringt weiteres Warten nichts –
+        # der Aufrufer muss neu anmelden.
+        if page_is_login_page(r.text, r.url):
+            return "logged_out"
         state = booking_state(parse_page(r.text))
         if state == "active":
             if attempt > 1:
@@ -2200,6 +3020,10 @@ def wait_for_booking(sess: Session, *, timeout: float | None, delay: float) -> s
 
 def do_monitor(args) -> int:
     user, pw = load_credentials(args)
+    # Alternative Zugangsdaten-Paare (config.json, credentials.txt, ...):
+    # Falls das erste Paar nicht funktioniert, wird das naechste probiert.
+    cred_candidates = credential_candidates(args)
+    totp_secret = resolve_totp_secret(args)
     interval = max(1.0, getattr(args, "interval", 20.0) or 20.0)
     cooldown = max(0.0, getattr(args, "cooldown", 180.0) or 0.0)
     threshold = max(0.0, getattr(args, "speed_threshold", 1.0) or 0.0)
@@ -2233,6 +3057,13 @@ def do_monitor(args) -> int:
     if getattr(args, "drain_on_throttle", False):
         monitor_log("Hinweis: --drain-on-throttle ist jetzt Standard.")
     monitor_log(f"Messpunkt: {st_url}")
+
+    # EINE Anmeldung fuer die gesamte Laufzeit: der Cookiejar wird
+    # weiterverwendet, ein Relogin passiert nur, wenn sim24 die Session
+    # tatsaechlich verworfen hat. Vorher wurde im BOOKING-State jedes Mal
+    # eine frische Session + Login aufgebaut (=> Captcha-Fenster pro Trigger).
+    keeper = LoginKeeper(args, user, pw, candidates=cred_candidates,
+                          totp_secret=totp_secret)
 
     # State machine: MEASING -> BOOKING -> COOLDOWN -> MEASING.
     # Netzfehler im BOOKING-State gehen direkt wieder nach BOOKING, ohne
@@ -2292,14 +3123,30 @@ def do_monitor(args) -> int:
         # ------------------------------------------------------------------ #
         if state == BOOKING:
             try:
-                sess = Session(verbose=args.verbose, dump_dir=args.dump,
-                               insecure=args.insecure)
-                do_login(sess, user, pw, args.verbose)
+                sess = keeper.sess
+                # Session pruefen: nur bei wirklich ungueltiger Session wird
+                # neu angemeldet (sonst bleibt der Login erhalten).
+                r = keeper.ensure_page()
+                if not session_is_valid(r):
+                    monitor_log("Login weiterhin nicht wirksam – COOLDOWN.")
+                    state = COOLDOWN
+                    continue
 
                 # Warten bis Buchen-Button aktiv ist
                 if activate_timeout is None or activate_timeout > 0:
                     btn_state = wait_for_booking(sess, timeout=activate_timeout,
-                                                 delay=refresh_delay)
+                                                 delay=refresh_delay,
+                                                 first_resp=r)
+                    if btn_state == "logged_out":
+                        # Session ist waehrend des Wartens abgelaufen ->
+                        # einmal neu anmelden und weiter warten.
+                        monitor_log("Session abgelaufen – melde mich neu an "
+                                    "und warte weiter ...")
+                        keeper.login()
+                        r = keeper.ensure_page()
+                        btn_state = wait_for_booking(
+                            sess, timeout=activate_timeout,
+                            delay=refresh_delay, first_resp=r)
                     if btn_state != "active":
                         timeout_txt = ("ohne Zeitlimit"
                                       if activate_timeout is None
@@ -2317,6 +3164,7 @@ def do_monitor(args) -> int:
                     ok, rc = run_booking_loop(
                         sess, args, raise_on_network_error=True
                     )
+                    keeper.save()
 
                     # Erfolg: prüfen ob Button noch aktiv ist
                     if ok > 0:
@@ -2404,6 +3252,10 @@ def do_poll_monitor(args) -> int:
     Semantik identisch zum Speedtest-Monitor sind.
     """
     user, pw = load_credentials(args)
+    # Alternative Zugangsdaten-Paare (config.json, credentials.txt, ...):
+    # Falls das erste Paar nicht funktioniert, wird das naechste probiert.
+    cred_candidates = credential_candidates(args)
+    totp_secret = resolve_totp_secret(args)
     cooldown = max(0.0, getattr(args, "cooldown", 180.0) or 0.0)
     poll_interval = max(1.0, float(
         os.environ.get("SIM24_POLL_INTERVAL")
@@ -2422,16 +3274,32 @@ def do_poll_monitor(args) -> int:
         f"Buchungen {cap_txt}, COOLDOWN {cooldown:g}s nach jedem Lauf."
     )
 
+    # EINE Anmeldung fuer die gesamte Laufzeit: der Cookiejar bleibt
+    # erhalten, ein Relogin passiert nur, wenn sim24 die Session wirklich
+    # verworfen hat. Vorher wurde bei JEDEM Tick neu angemeldet – das hat
+    # nicht nur langsam, sondern auch regelmaessig ein Captcha ausgeloest.
+    keeper = LoginKeeper(args, user, pw, candidates=cred_candidates,
+                          totp_secret=totp_secret)
+
     while True:
-        sess = Session(verbose=args.verbose, dump_dir=args.dump,
-                       insecure=args.insecure)
+        sess = keeper.sess
         try:
-            do_login(sess, user, pw, args.verbose)
-            r = fetch_gprs(sess)
+            # Laedt die Nachbuchseite und meldet nur dann neu an, wenn die
+            # Session nicht mehr gueltig ist.
+            r = keeper.ensure_page()
+            if not session_is_valid(r):
+                monitor_log("Login weiterhin nicht wirksam – neuer "
+                            f"Versuch in {poll_interval:g}s.")
+                time.sleep(poll_interval)
+                continue
             state = booking_state(parse_page(r.text))
             monitor_log(
                 f"Poll: 'Buchen' = {booking_state_text(state)}."
             )
+            # Cookie-Datei aktuell halten (der Server verlaengert die
+            # Session-Cookies ggf. bei jedem Zugriff) – unveraenderte
+            # Inhalte werden nicht neu geschrieben.
+            keeper.save()
 
             if state != "active":
                 time.sleep(poll_interval)
@@ -2441,6 +3309,7 @@ def do_poll_monitor(args) -> int:
             ok, rc = run_booking_loop(
                 sess, args, raise_on_network_error=True
             )
+            keeper.save()
             monitor_log(
                 f"Lauf beendet: {ok} Buchung(en), Code {rc}."
             )
@@ -2476,18 +3345,37 @@ def do_poll_monitor(args) -> int:
 def build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(
         description="sim24 Datenvolumen nachbuchen (ohne Browser).")
-    p.add_argument("command", choices=["book", "status", "login", "monitor"],
+    p.add_argument("command", choices=["book", "status", "login", "monitor",
+                                       "totp"],
                    help="book = nachbuchen, status = Verbrauch zeigen, "
                         "login = nur anmelden, monitor = Dauerlauf; mit "
                         "--mode speedtest (Standard) wird die Geschwindigkeit "
                         "gemessen und bei Drosselung gebucht, mit --mode "
                         "button-poll nur der 'Buchen'-Button alle "
-                        "--poll-interval s geprueft")
+                        "--poll-interval s geprueft; totp = gibt den "
+                        "aktuellen 2FA-Code aus (Diagnose)")
     p.add_argument("--user", "-u", help="Benutzername (sonst Env/Config/Abfrage)")
     p.add_argument("--password", "-p", help="Passwort (sonst Env/Config/Abfrage)")
     p.add_argument("--config", "-c", help="Pfad zur config.json")
+    p.add_argument("--totp-secret", metavar="BASE32",
+                   help="2FA-Secret (Base32) fuer die Authentifizierungs-App; "
+                        "sonst Env SIM24_TOTP_SECRET bzw. 'totp_secret' in "
+                        "config.json. Wird nie ausgegeben oder geloggt.")
     p.add_argument("--dump", metavar="DIR",
                    help="alle HTTP-Antworten in DIR speichern (Diagnose)")
+    p.add_argument("--cookie-file", metavar="PFAD",
+                   help="Datei, in der die Session-Cookies (Login) "
+                        "gespeichert werden. Default: <sim24.py>/captcha-runtime/"
+                        "cookies.json (im Docker-Setup das gemountete Volume), "
+                        "sonst ~/.config/sim24/cookies.json. Damit bleibt der "
+                        "Login auch ueber Prozess-/Container-Neustarts hinweg "
+                        "erhalten. Auch SIM24_COOKIE_FILE.")
+    p.add_argument("--no-persist-session", action="store_true",
+                   help="Session-Cookies nicht auf Platte speichern – der "
+                        "Login gilt dann nur fuer den laufenden Prozess")
+    p.add_argument("--force-login", action="store_true",
+                   help="status/book/login: immer neu anmelden, statt eine "
+                        "gespeicherte Session weiterzuverwenden (Diagnose)")
     p.add_argument("--verbose", "-v", action="store_true",
                    help="ausfuehrliche Ausgabe")
     p.add_argument("--insecure", action="store_true",
@@ -2575,6 +3463,8 @@ def build_parser() -> argparse.ArgumentParser:
 def main(argv=None) -> int:
     args = build_parser().parse_args(argv)
     configure_captcha_ocr(args)
+    if args.command == "totp":
+        return do_totp(args)
     if args.command == "monitor":
         if getattr(args, "mode", "speedtest") == "button-poll":
             return do_poll_monitor(args)

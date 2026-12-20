@@ -46,6 +46,7 @@ Nachbuchen moeglich: JA
 | `python3 sim24.py book`    | 2 GB nachbuchen (kompletter Flow)                  |
 | `python3 sim24.py login`   | Nur den Login testen                               |
 | `python3 sim24.py monitor` | Datengeschwindigkeit messen und bei Drosselung automatisch nachbuchen |
+| `python3 sim24.py totp`   | Aktuellen 2FA-Code ausgeben (prüft, ob das Secret stimmt) |
 
 Optionen:
 
@@ -55,6 +56,10 @@ Optionen:
 | `-u`, `--user`        | Benutzername direkt angeben                           |
 | `-p`, `--password`    | Passwort direkt angeben                               |
 | `-c`, `--config PFAD` | Eigene Zugangsdaten-Datei                             |
+| `--totp-secret BASE32` | 2FA-Secret für die Authentifizierungs-App             |
+| `--cookie-file PFAD` | Datei für die gespeicherte Session (siehe „Login behalten") |
+| `--no-persist-session` | Session nicht auf Platte speichern (nur im laufenden Prozess) |
+| `--force-login` | `status`/`book`/`login`: immer neu anmelden statt eine gespeicherte Session zu verwenden |
 | `--dump VERZ`         | Alle Server-Antworten in `VERZ/` speichern (Diagnose) |
 | `--insecure`          | TLS-Prüfung abschalten (nur Notfall)                  |
 | `--retries N`         | Wiederholungen bei Netzfehlern (Standard 2)           |
@@ -107,11 +112,17 @@ Das Tool sucht in dieser Reihenfolge:
 1. `--user` / `--password`
 2. Umgebungsvariablen `SIM24_USER` / `SIM24_PASS`
 3. Datei (zuerst gefunden gewinnt):
-   - `./credentials.txt`   → Format `benutzer:passwort` (eine Zeile)
    - `./config.json`       → `{"user": "...", "password": "..."}`
-   - `~/.config/sim24/credentials.txt`
+   - `./credentials.txt`   → Format `benutzer:passwort` (eine Zeile)
    - `~/.config/sim24/config.json`
+   - `~/.config/sim24/credentials.txt`
 4. Interaktive Abfrage (Passwort wird verdeckt eingegeben)
+
+> **Mehrere Quellen:** Liegen die Zugangsdaten in mehreren Dateien vor und
+> widersprechen sich (z.B. altes Passwort in `config.json`, neues in
+> `credentials.txt`), probiert das Tool **alle** vollständigen Paare
+> nacheinander durch – das erste funktionierende gewinnt. Bei genau einer
+> Quelle ändert sich nichts (kein zusätzlicher Login-Versuch).
 
 > **Sicherheit:** Die Datei liegt im Klartext auf dem Gerät. Schütze sie mit
 > `chmod 600 credentials.txt` und lege sie nicht in eine Cloud/ein Git-Repo.
@@ -126,23 +137,140 @@ maxmustermann:meinGeheimesPasswort
 
 ---
 
+## Login behalten (Session)
+
+Ein Login bei sim24 ist „teuer": sim24 zeigt bei jedem Anmeldeversuch
+zusätzlich ein **Captcha** und (wenn 2FA aktiv ist) einen zeitbasierten Code.
+Deshalb meldet sich das Tool **nicht** bei jedem Lauf erneut an:
+
+* **Im laufenden Monitor** bleibt die Anmeldung (Cookie-Sitzung) über alle
+  Poll-Ticks und Speedtest-Trigger hinweg bestehen. Neu angemeldet wird nur,
+  wenn sim24 die Sitzung tatsächlich verworfen hat – erkennbar daran, dass
+  die Seite wieder das Login-Formular zeigt. Ein abgelaufener Login kostet
+  also **einen** Login, nicht einen pro Tick.
+* **Über einen Neustart hinweg** (Container/Prozess neu starten) bleibt die
+  Sitzung ebenfalls erhalten: die Cookies werden in einer Datei abgelegt und
+  beim nächsten Start wieder eingelesen. Standardpfad:
+  * im Docker-Setup `./captcha-runtime/cookies.json` (auf dem Host, im
+    gemounteten Volume – überlebt `docker compose restart`),
+  * sonst `~/.config/sim24/cookies.json`.
+
+Die Datei enthält gültige Sitzungs-Token und wird mit `chmod 600` angelegt –
+sie gehört **nicht** ins Git-Repo (im Docker-Setup ist `captcha-runtime/`
+bereit ausgeschlossen).
+
+Die Sitzung ist nur so lange gültig, wie sim24 sie auf dem Server vorhält
+(ca. 2 Stunden). Danach meldet sich das Tool automatisch wieder an – mit
+Captcha und 2FA, aber **einmal**, nicht bei jedem Poll.
+
+```bash
+# Session-Datei explizit woanders ablegen
+python3 sim24.py monitor --cookie-file /pfad/cookies.json
+
+# Session nur im laufenden Prozess halten (nichts auf Platte)
+python3 sim24.py monitor --no-persist-session
+
+# Diagnose: wirklich neu anmelden (Captcha + 2FA), statt die Session zu verwenden
+python3 sim24.py status --force-login
+```
+
+---
+
+## 2FA (Authentifizierungs-App)
+
+Hat sim24 bei dir den zweiten Faktor aktiv, fragt der Login zusätzlich einen
+zeitbasierten Code (6 Stellen, 30-Sekunden-Takt) ab. Das Tool rechnet ihn
+selbst – im Docker-Container gibt es ja kein TTY zum Handeingeben.
+
+**Das Secret bekommst du bei der 2FA-Aktivierung im sim24-Portal** (dort
+steht ein „Schlüssel"/„Secret", das du in deine Auth-App einträgst). Es ist
+ein Base32-String, z.B. `JBSWY3DPEHPK3PXP`.
+
+**Wo du es einträgst** (Reihenfolge der Auflösung):
+
+1. `config.json` – praktischste Variante, wirkt für Host **und** Container:
+
+   ```json
+   {
+     "user": "maxmustermann",
+     "password": "meinGeheimesPasswort",
+     "totp_secret": "JBSWY3DPEHPK3PXP"
+   }
+   ```
+
+   Alternativ als Objekt mit Zusatz-Optionen:
+   `"totp": {"secret": "JBSWY3DPEHPK3PXP", "digits": 6, "period": 30}`
+
+2. Umgebungsvariable `SIM24_TOTP_SECRET=JBSWY3DPEHPK3PXP`
+   (im Docker-Setup: in die `.env` neben `docker-compose.yml` – dort wird es
+   per `${SIM24_TOTP_SECRET}` in den Container durchgereicht)
+
+3. `credentials.txt` – als eigene Zeile:
+
+   ```
+   maxmustermann:meinGeheimesPasswort
+   totp: JBSWY3DPEHPK3PXP
+   ```
+
+4. Beim Aufruf: `--totp-secret JBSWY3DPEHPK3PXP`
+
+**Prüfen, ob das Secret passt:**
+
+```bash
+python3 sim24.py totp
+# -> 2FA-Code: 123456   (noch 18s gueltig)
+```
+
+Vergleich das mit dem Code in deiner Auth-App: gleicher Code = Secret stimmt.
+(Innerhalb von 1–2 Sekunden kann der Code schon der nächste sein.)
+
+Das Secret wird **nie** ausgegeben oder geloggt – der `totp`-Befehl gibt nur
+den errechneten Code aus.
+
+**Wie sim24 den Code abfragt:** sim24 zeigt nach dem Passwort ein
+zweites Formular („Code aus der Authentifizierungs-App") mit sechs
+Eingabefeldern. Das Tool trägt den errechneten Code dort ein und
+schickt ihn ab. Im Log steht:
+
+```
+2FA-Schritt erkannt (Feld 'totpCode') – sende TOTP-Code ...
+Login OK.
+```
+
+Sollte sim24 den Code einmal ablehnen, holt das Tool automatisch einen
+neuen (bis zu 3× pro Login).
+
+> **Falls der Login trotzdem scheitert:** Die Uhrzeit muss stimmen. Im
+> Container prüfen mit `docker compose run --rm sim24 date`. Läuft die
+> Rechneruhr daneben, ist der errechnete Code falsch.
+
+---
+
 ## Captcha
 
 Manchmal verlangt sim24 ein Captcha (Buchstaben/Zahlen) – beim Login und/oder im
 „Aktivieren"-Dialog. Das Tool erkennt das automatisch, lädt das Bild und löst es
 in dieser Reihenfolge:
 
-0. **Automatisch per PyTorch-CRNN (Standard, lokal):** Das Tool nutzt das
-   trainierte Modell aus [`faultierGPT/sim24_captcha`](https://github.com/faultierGPT/sim24_captcha)
-   (CRNN + CTC, 200×50 px, 5-stellig alphanumerisch in Trebuchet MS Bold mit
-   Squiggly-Noise). Das Bild wird vom Solver in einer Temp-Datei
-   vorverarbeitet (farbinvariante Foreground-Map, Standardisierung) und mit
-   Greedy-CTC-Decoding gelesen; das Ergebnis kommt mit einer
-   **Confidence** (Produkt der Per-Char-Softmax-Wahrscheinlichkeiten). Liegt
-   die Confidence unter `SIM24_CAPTCHA_MIN_CONF` (Standard 0.30), wird der
+0. **Automatisch per PyTorch-CRNN (Standard, lokal):** Das Tool nutzt ein
+   CRNN+CTC-Modell (200×50 px, 5-stellig alphanumerisch). Das Bild wird vom
+   Solver in einer Temp-Datei vorverarbeitet (farbinvariante Foreground-Map,
+   Standardisierung) und mit Greedy-CTC-Decoding gelesen; das Ergebnis kommt
+   mit einer **Confidence** (Produkt der Per-Char-Softmax-Wahrscheinlichkeiten).
+   Liegt die Confidence unter `SIM24_CAPTCHA_MIN_CONF` (Standard 0.30), wird der
    Guess verworfen und der Buchungs-/Login-/Monitor-Loop holt ein **frisches
    Captcha und versucht es erneut** (bis zu 5×). Kein Cloud-Dienst, keine
    API-Kosten, das Bild verlässt den Rechner nicht.
+
+   > **Wichtig (2026-12-13):** sim24 liefert heute Captchas in einem
+   > **anderen Stil** als das Upstream-Modell erwartet (mehrfarbige Zeichen,
+   > andere Schrift) – mit dem Originalmodell lag die Trefferquote nur bei
+   > ~4 % (ganzer Code) bzw. ~44 % (einzelne Zeichen). `examples/` und
+   > `examples2/` enthalten deshalb **162 aktuelle Captchas** (live von
+   > sim24 geholt und von Hand beschriftet); das mitgelieferte
+   > `models/captcha_net.pt` ist genau darauf trainiert und kommt auf
+   > **~95 %** (Gesamtmenge) bzw. **~75 %** (held-out). Weitere Beispiele
+   > verbessern die Trefferquote weiter.
 1. **Interaktiv (Terminal):** Findet der Solver nichts (oder ist die OCR aus),
    wird das Bild als `sim24_captcha.png` gespeichert und – falls möglich –
    automatisch geöffnet (tkinter-Dialog bei Display, sonst `xdg-open`/
@@ -160,9 +288,14 @@ python3 -m pip install torch numpy pillow
 
 # 2. Modell trainieren (legt models/captcha_net.pt an)
 python3 captcha_solver_cli.py train
+# Mit den mitgelieferten Live-Beispielen (examples/ + examples2/):
+python3 captcha_solver_cli.py train --data examples examples2
 # Mehr Beispiele verbessern die Genauigkeit: Bilder nach examples/ oder
-# examples1/ kopieren, Filename = Loesung, dann erneut trainieren.
+# examples2/ kopieren, Filename = Loesung, dann erneut trainieren.
 ```
+
+> Der Trainingslauf braucht torch – im Docker-Image ist das vorhanden:
+> `docker compose run --rm sim24 python3 /app/captcha_solver_cli.py train --data examples examples2`
 
 **Modell-Pfade (Suchreihenfolge):**
 

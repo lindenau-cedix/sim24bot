@@ -34,6 +34,12 @@ services:
       - ALL
     cap_add:
       - NET_RAW       # nicht zwingend; nur falls jemand später ICMP-Pings o.ä. ergänzt
+      # DAC_OVERRIDE: nötig, damit der Container die Zugangsdaten-Dateien
+      # (config.json / credentials.txt) mit Modus 600 lesen kann. Ohne
+      # dieses Cap darf root die Dateien des Host-Benutzers (uid 1000)
+      # nicht lesen – der Login scheitert dann mit
+      # "Kein Benutzername angegeben" bzw. "Kein 2FA-Secret gefunden".
+      - DAC_OVERRIDE
     read_only: true
     tmpfs:
       - /tmp:size=64m,mode=1777
@@ -48,22 +54,53 @@ services:
     #   Antwortdatei-Pendant "sim24_captcha.txt" hierhin, falls OCR
     #   inaktiv ist; gemountet, damit der Code nicht im Container
     #   verschwindet, wenn er neu startet.
+    #
+    # WICHTIG: das ":z" ist auf SELinux-Systemen (Fedora/RHEL) Pflicht!
+    # Ohne ":z" tragen die Host-Dateien ihr Label (z.B. "user_home_t"),
+    # während der Container-Prozess in "container_t" laeuft – SELinux
+    # verweigert dann den Zugriff und sim24.py meldet
+    # "Kein Benutzername angegeben" (die Datei ist nicht lesbar).
+    # ":z" relabelt die Dateien beim Container-Start auf "container_file_t".
+    # Nachdem die Datei auf dem Host *ersetzt* wurde (neue inode, z.B. via
+    # "sed -i" oder neuem Editor-Speichern), muss der Container neu
+    # erstellt werden:  docker compose up -d --force-recreate
     volumes:
-      - ./config.json:/app/config.json:ro
-      - ./credentials.txt:/app/credentials.txt:ro
-      - ./models:/app/models
-      - ./captcha-runtime:/app/captcha-runtime
+      - ./config.json:/app/config.json:ro,z
+      - ./credentials.txt:/app/credentials.txt:ro,z
+      - ./models:/app/models:z
+      - ./captcha-runtime:/app/captcha-runtime:z
     environment:
-      # Credentials direkt via Env haben Vorrang vor config.json/credentials.txt
+      # Zugangsdaten und Captcha-Optionen kommen aus der .env-Datei neben
+      # diesem Compose-File. WICHTIG: Compose injiziert .env-Werte NICHT
+      # automatisch in den Container – die .env-Datei speist nur die
+      # ${...}-Substitutionen in dieser Datei. Deshalb wird hier jedes
+      # benoetigte Var hier durchgereicht. Leerer Wert = kein Override;
+      # sim24.py faellt dann auf config.json/credentials.txt zurueck.
+      #
+      # Credentials via Env haben Vorrang vor config.json/credentials.txt
       # (siehe AGENTS.md, Abschnitt "Zugangsdaten" / sim24.py load_credentials()).
-      # In docker-compose.yml setzt man sie besser NICHT hier, sondern in
-      # einer .env-Datei neben diesem Compose-File (siehe .env.example).
-      SIM24_CAPTCHA_MIN_CONF: "0.30"
-      SIM24_CAPTCHA_OCR_ATTEMPTS: "5"
+      SIM24_USER: "${SIM24_USER:-}"
+      SIM24_PASS: "${SIM24_PASS:-}"
+      # 2FA-Secret (Base32) aus dem sim24-2FA-Setup. sim24.py rechnet daraus
+      # selbst den zeitbasierten TOTP-Code (kein TTY, kein Handeingeben).
+      SIM24_TOTP_SECRET: "${SIM24_TOTP_SECRET:-}"
       # Falls man das Captcha fix vorgeben will (kein OCR, kein Dialog):
-      # SIM24_CAPTCHA: "abc12"
-      # Falls man OCR komplett ausschalten will:
-      # SIM24_CAPTCHA_OCR: "0"
+      SIM24_CAPTCHA: "${SIM24_CAPTCHA:-}"
+      # Falls man OCR komplett ausschalten will ("0"):
+      SIM24_CAPTCHA_OCR: "${SIM24_CAPTCHA_OCR:-}"
+      # Modellpfad INNERHALB des Containers (z.B. /app/models/captcha_net.pt).
+      SIM24_CAPTCHA_MODEL: "${SIM24_CAPTCHA_MODEL:-}"
+      SIM24_CAPTCHA_MIN_CONF: "${SIM24_CAPTCHA_MIN_CONF:-0.30}"
+      SIM24_CAPTCHA_OCR_ATTEMPTS: "${SIM24_CAPTCHA_OCR_ATTEMPTS:-5}"
+      # Abstand zwischen den Button-Pruefungen im Modus "--mode button-poll".
+      SIM24_POLL_INTERVAL: "${SIM24_POLL_INTERVAL:-}"
+      # Datei fuer die gespeicherte Session (Cookies). Damit bleibt der
+      # Login auch ueber "docker compose restart" hinweg erhalten – der
+      # Monitor meldet sich also nicht bei jedem Poll-Tick neu an (das
+      # kostet bei sim24 ein Captcha). Leer = Standardpfad
+      # /app/captcha-runtime/cookies.json (gemountetes Volume).
+      # Mit "0" wird die Session nicht gespeichert.
+      SIM24_COOKIE_FILE: "${SIM24_COOKIE_FILE:-}"
       TZ: Europe/Berlin
 
     # Falls die Host-Firewall keine interaktiven Container mag, kann man
@@ -94,9 +131,9 @@ services:
       - --mode
       - button-poll
       - --poll-interval
-      - "60"
+      - "15"
       - --cooldown
-      - "180"
+      - "0"
       - --config
       - /app/config.json
 
